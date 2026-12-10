@@ -117,17 +117,34 @@ func ParsePipeDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Documen
 	doc.Diagnostics = append(doc.Diagnostics, encDiags...)
 	doc.Repairs = append(doc.Repairs, encRepairs...)
 
-	lines := splitLinesPreserveIndex(string(cleaned))
-	// Find first non-empty line (version tag) and second non-empty line (headers).
-	idx := 0
-	for idx < len(lines) && strings.TrimSpace(lines[idx].text) == "" {
-		idx++
+	pos := 0
+	lineNum := 0
+	nextLine := func() (indexedLine, bool) {
+		for pos < len(cleaned) {
+			nl := bytes.IndexByte(cleaned[pos:], '\n')
+			var lineBytes []byte
+			if nl < 0 {
+				lineBytes = cleaned[pos:]
+				pos = len(cleaned)
+			} else {
+				lineBytes = cleaned[pos : pos+nl]
+				pos += nl + 1
+			}
+			lineNum++
+			lineBytes = bytes.TrimSuffix(lineBytes, []byte{'\r'})
+			if len(bytes.TrimSpace(lineBytes)) == 0 {
+				continue
+			}
+			return indexedLine{lineNum: lineNum, text: string(lineBytes)}, true
+		}
+		return indexedLine{}, false
 	}
-	if idx >= len(lines) {
+
+	verLn, ok := nextLine()
+	if !ok {
 		return nil, ErrMalformedHeader
 	}
-	verLine := strings.TrimSpace(lines[idx].text)
-	idx++
+	verLine := strings.TrimSpace(verLn.text)
 
 	expectedVer := "LEDES1998B[]"
 	canonicalHeaders := Headers1998B
@@ -146,18 +163,13 @@ func ParsePipeDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Documen
 	}
 
 	if !strings.EqualFold(verLine, expectedVer) {
-		return nil, fmt.Errorf("%w: expected %s, got %q", ErrMalformedHeader, expectedVer, verLine)
+		return nil, fmt.Errorf("%w: expected %s", ErrMalformedHeader, expectedVer)
 	}
 
-	for idx < len(lines) && strings.TrimSpace(lines[idx].text) == "" {
-		idx++
-	}
-	if idx >= len(lines) {
+	hdrLine, ok := nextLine()
+	if !ok {
 		return nil, fmt.Errorf("%w: missing column header row", ErrMalformedHeader)
 	}
-
-	hdrLine := lines[idx]
-	idx++
 	if !strings.HasSuffix(strings.TrimSpace(hdrLine.text), "[]") {
 		return nil, fmt.Errorf("%w: header row line %d must end with []", ErrMalformedHeader, hdrLine.lineNum)
 	}
@@ -200,12 +212,17 @@ func ParsePipeDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Documen
 		rounding = RoundingHalfUp
 	}
 
+	maxInv, maxLines := EffectiveLimits(opts)
+	totalLineItems := 0
 	repairedPipeCount := 0
-	for ; idx < len(lines); idx++ {
-		ln := lines[idx]
+	for ln, ok := nextLine(); ok; ln, ok = nextLine() {
 		trimmed := strings.TrimSpace(ln.text)
 		if trimmed == "" {
 			continue
+		}
+		totalLineItems++
+		if totalLineItems > maxLines {
+			return nil, fmt.Errorf("%w: line item count exceeds maximum (%d)", ErrPayloadTooLarge, maxLines)
 		}
 		if !strings.HasSuffix(trimmed, "[]") {
 			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
@@ -285,6 +302,9 @@ func ParsePipeDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Documen
 
 		invIdx, exists := invoiceMap[invNum]
 		if !exists {
+			if len(doc.Invoices) >= maxInv {
+				return nil, fmt.Errorf("%w: invoice count exceeds maximum (%d)", ErrPayloadTooLarge, maxInv)
+			}
 			invTotalRaw := get("INVOICE_TOTAL")
 			invTotalMinor, err := ParseMinor(invTotalRaw, minorScale)
 			if err != nil && invTotalRaw != "" {
@@ -297,9 +317,42 @@ func ParsePipeDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Documen
 				})
 			}
 			netRaw := get("INVOICE_NET_TOTAL")
-			netMinor, _ := ParseMinor(netRaw, minorScale)
-			taxRaw := firstNonEmptyStr(get("INVOICE_TAX_TOTAL"), get("INVOICE_REPORTED_TAX_TOTAL"))
-			taxMinor, _ := ParseMinor(taxRaw, minorScale)
+			var netMinor int64
+			if netRaw != "" {
+				var nErr error
+				netMinor, nErr = ParseMinor(netRaw, minorScale)
+				if nErr != nil {
+					doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+						Severity: "error",
+						Code:     "ERR_INVALID_DECIMAL",
+						Line:     ln.lineNum,
+						Field:    "INVOICE_NET_TOTAL",
+						Message:  fmt.Sprintf("invalid INVOICE_NET_TOTAL %q: %v", netRaw, nErr),
+					})
+				}
+			}
+			taxField := "INVOICE_TAX_TOTAL"
+			taxRaw := get("INVOICE_TAX_TOTAL")
+			if taxRaw == "" {
+				taxRaw = get("INVOICE_REPORTED_TAX_TOTAL")
+				if taxRaw != "" {
+					taxField = "INVOICE_REPORTED_TAX_TOTAL"
+				}
+			}
+			var taxMinor int64
+			if taxRaw != "" {
+				var txErr error
+				taxMinor, txErr = ParseMinor(taxRaw, minorScale)
+				if txErr != nil {
+					doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+						Severity: "error",
+						Code:     "ERR_INVALID_DECIMAL",
+						Line:     ln.lineNum,
+						Field:    taxField,
+						Message:  fmt.Sprintf("invalid %s %q: %v", taxField, taxRaw, txErr),
+					})
+				}
+			}
 
 			inv := Invoice{
 				InvoiceNumber:         invNum,
@@ -346,7 +399,15 @@ func ParsePipeDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Documen
 			invTotalRaw := get("INVOICE_TOTAL")
 			if invTotalRaw != "" {
 				invTotalMinor, err := ParseMinor(invTotalRaw, doc.Invoices[invIdx].MinorScale)
-				if err == nil && invTotalMinor != doc.Invoices[invIdx].ReportedTotalMinor {
+				if err != nil {
+					doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+						Severity: "error",
+						Code:     "ERR_INVALID_DECIMAL",
+						Line:     ln.lineNum,
+						Field:    "INVOICE_TOTAL",
+						Message:  fmt.Sprintf("invalid INVOICE_TOTAL %q: %v", invTotalRaw, err),
+					})
+				} else if invTotalMinor != doc.Invoices[invIdx].ReportedTotalMinor {
 					doc.Invoices[invIdx].ReportedTotalConflict = true
 				}
 			}
@@ -413,11 +474,31 @@ func ParsePipeDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Documen
 		var taxRateE6, taxTotMinor int64
 		taxRateRaw := get("LINE_ITEM_TAX_RATE")
 		if taxRateRaw != "" {
-			taxRateE6, _ = ParseScaledE6(taxRateRaw)
+			var trErr error
+			taxRateE6, trErr = ParseScaledE6(taxRateRaw)
+			if trErr != nil {
+				doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+					Severity: "error",
+					Code:     "ERR_INVALID_DECIMAL",
+					Line:     ln.lineNum,
+					Field:    "LINE_ITEM_TAX_RATE",
+					Message:  fmt.Sprintf("invalid LINE_ITEM_TAX_RATE %q: %v", taxRateRaw, trErr),
+				})
+			}
 		}
 		taxTotRaw := get("LINE_ITEM_TAX_TOTAL")
 		if taxTotRaw != "" {
-			taxTotMinor, _ = ParseMinor(taxTotRaw, ms)
+			var ttErr error
+			taxTotMinor, ttErr = ParseMinor(taxTotRaw, ms)
+			if ttErr != nil {
+				doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+					Severity: "error",
+					Code:     "ERR_INVALID_DECIMAL",
+					Line:     ln.lineNum,
+					Field:    "LINE_ITEM_TAX_TOTAL",
+					Message:  fmt.Sprintf("invalid LINE_ITEM_TAX_TOTAL %q: %v", taxTotRaw, ttErr),
+				})
+			}
 		}
 
 		computedTot := CalcLineTotalMinor(unitsE4, rateE4, adjMinor, ms, rounding)
@@ -632,23 +713,6 @@ func FormatPipeDocument(doc *Document, target Dialect) ([]byte, error) {
 type indexedLine struct {
 	lineNum int
 	text    string
-}
-
-func splitLinesPreserveIndex(s string) []indexedLine {
-	var out []indexedLine
-	start := 0
-	lineNum := 1
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\n' {
-			out = append(out, indexedLine{lineNum: lineNum, text: strings.TrimSuffix(s[start:i], "\r")})
-			lineNum++
-			start = i + 1
-		}
-	}
-	if start < len(s) {
-		out = append(out, indexedLine{lineNum: lineNum, text: strings.TrimSuffix(s[start:], "\r")})
-	}
-	return out
 }
 
 func firstNonEmptyStr(vals ...string) string {

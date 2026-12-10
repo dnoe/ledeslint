@@ -41,11 +41,20 @@ type Diagnostic struct {
 	Message  string `json:"message"`
 }
 
-// ParseOptions configures framing recovery and rounding behavior.
+const (
+	// MaxInvoices caps parsed invoices per document to prevent memory amplification DoS.
+	MaxInvoices = 2000
+	// MaxLineItems caps parsed line items per document by default to prevent OOM DoS.
+	MaxLineItems = 100000
+)
+
+// ParseOptions configures framing recovery, rounding, and parser resource bounds.
 type ParseOptions struct {
 	RepairMojibake bool
 	RepairPipes    bool
 	Rounding       RoundingMode
+	MaxInvoices    int // optional override (<= MaxInvoices; defaults to MaxInvoices when <= 0)
+	MaxLineItems   int // optional override (<= MaxLineItems; defaults to MaxLineItems when <= 0)
 }
 
 // Document is the parsed framing AST shared across pipe-delimited and XML LEDES dialects.

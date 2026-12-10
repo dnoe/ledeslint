@@ -2,6 +2,19 @@ package frame
 
 import "fmt"
 
+// EffectiveLimits returns the resolved invoice and line-item limits for ParseOptions.
+func EffectiveLimits(opts ParseOptions) (maxInvoices, maxLineItems int) {
+	maxInvoices = MaxInvoices
+	if opts.MaxInvoices > 0 && opts.MaxInvoices < maxInvoices {
+		maxInvoices = opts.MaxInvoices
+	}
+	maxLineItems = MaxLineItems
+	if opts.MaxLineItems > 0 && opts.MaxLineItems < maxLineItems {
+		maxLineItems = opts.MaxLineItems
+	}
+	return maxInvoices, maxLineItems
+}
+
 // Parse detects the LEDES dialect from byte 0, enforces the XML DTD/ENTITY firewall,
 // validates/repairs encoding and stray pipes, and returns the unified Document AST.
 func Parse(raw []byte, opts ParseOptions) (*Document, error) {

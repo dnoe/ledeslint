@@ -213,3 +213,126 @@ func FuzzParseLEDES(f *testing.F) {
 		}
 	})
 }
+
+func TestScanXMLFirewallZeroAllocAndLimits(t *testing.T) {
+	bigValid := []byte(`<?xml version="1.0"?><ledesxm>` + strings.Repeat("<fee><charge_desc>ok</charge_desc></fee>", 500) + `</ledesxm>`)
+	allocs := testing.AllocsPerRun(50, func() {
+		if err := ScanXMLFirewall(bigValid); err != nil {
+			t.Fatalf("unexpected firewall err: %v", err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("ScanXMLFirewall allocated %v times, want 0", allocs)
+	}
+
+	for _, payload := range [][]byte{
+		[]byte(`<?xml version="1.0"?><!doctype foo><ledesxm/>`),
+		[]byte(`<ledesxm><!EnTiTy x "y"></ledesxm>`),
+		[]byte(`<ledesxm><!entity`),
+	} {
+		if err := ScanXMLFirewall(payload); !errors.Is(err, ErrXMLDTDProhibited) {
+			t.Fatalf("ScanXMLFirewall(%q) = %v, want ErrXMLDTDProhibited", payload, err)
+		}
+	}
+
+	// Compact <fee/> bomb exceeding custom MaxLineItems and default MaxInvoices.
+	xmlBomb := []byte(`<?xml version="1.0"?><ledesxm xmlns="http://www.ledes.org/ledesxml2.1"><firm><client><matter><invoice><invoice_info><inv_id>1</inv_id></invoice_info>` +
+		strings.Repeat("<fee/>", 5001) +
+		`</invoice></matter></client></firm></ledesxm>`)
+	if _, err := Parse(xmlBomb, ParseOptions{MaxLineItems: 5000}); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("expected ErrPayloadTooLarge for >5000 XML line items, got %v", err)
+	}
+
+	// Compact <invoice/> bomb exceeding MaxInvoices.
+	var invXML strings.Builder
+	invXML.WriteString(`<?xml version="1.0"?><ledesxm xmlns="http://www.ledes.org/ledesxml2.1"><firm><client><matter>`)
+	for i := 0; i < MaxInvoices+1; i++ {
+		invXML.WriteString(`<invoice><invoice_info><inv_id>I</inv_id></invoice_info></invoice>`)
+	}
+	invXML.WriteString(`</matter></client></firm></ledesxm>`)
+	if _, err := Parse([]byte(invXML.String()), ParseOptions{}); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("expected ErrPayloadTooLarge for >MaxInvoices XML, got %v", err)
+	}
+
+	// Pipe line-item cap via MaxLineItems override.
+	lines := strings.Split(strings.TrimSpace(sample1998B), "\n")
+	pipeHeader := lines[0] + "\n" + lines[1] + "\n"
+	pipeBomb := pipeHeader + strings.Repeat(lines[2]+"\n", 12)
+	if _, err := Parse([]byte(pipeBomb), ParseOptions{MaxLineItems: 10}); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("expected ErrPayloadTooLarge for >10 pipe rows, got %v", err)
+	}
+}
+
+func TestInvalidDecimalsEmitDiagnosticsAndHeaderRedacted(t *testing.T) {
+	// Malformed XML decimals must emit ERR_INVALID_DECIMAL (never silently zero to valid $0.00).
+	badXML := []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<ledesxm xmlns="http://www.ledes.org/ledesxml2.1" version="2.1">
+  <firm><lf_id>1</lf_id><client><cl_id>1</cl_id><matter><lf_matter_id>1</lf_matter_id>
+    <invoice>
+      <invoice_info>
+        <inv_id>INV-BAD-DEC</inv_id>
+        <inv_currency>USD</inv_currency>
+        <inv_net_total>$1,000.00</inv_net_total>
+        <inv_tax_total>100,00</inv_tax_total>
+        <inv_total_net_due>$1,100.00</inv_total_net_due>
+      </invoice_info>
+      <fee type="F">
+        <line_item_number>1</line_item_number>
+        <units>1,000.00</units>
+        <rate>$500.00</rate>
+        <adjustment_amount>bad</adjustment_amount>
+        <total_amount>$1,000.00</total_amount>
+        <tax>
+          <tx_rate>20%</tx_rate>
+          <tx_amt>$100.00</tx_amt>
+        </tax>
+      </fee>
+    </invoice>
+  </matter></client></firm>
+</ledesxm>`)
+	doc, err := Parse(badXML, ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse badXML: %v", err)
+	}
+	errFields := make(map[string]bool)
+	for _, d := range doc.Diagnostics {
+		if d.Code == "ERR_INVALID_DECIMAL" {
+			errFields[d.Field] = true
+		}
+	}
+	for _, want := range []string{"inv_net_total", "inv_tax_total", "inv_total_net_due", "units", "rate", "adjustment_amount", "total_amount", "tx_rate", "tx_amt"} {
+		if !errFields[want] {
+			t.Fatalf("missing ERR_INVALID_DECIMAL for XML field %q; got fields=%v", want, errFields)
+		}
+	}
+
+	// Malformed 98BI pipe tax/net decimals must also emit ERR_INVALID_DECIMAL.
+	bad98BI := "LEDES98BI[]\n" +
+		strings.Join(Headers98BI, "|") + "[]\n" +
+		"20261130|INV-1|C1|M1|1200.00|20261101|20261130|desc|1|F|2.0000|0.00|1000.00|20261112|L310||A103|TK1|work|LF1|500.0000|Name|PT|CM1|PO1|TAX1|Matter|$200.00|$1,000.00|USD|L|F|O|Firm|A1||City|ST|12345|US|Client|A1||City|ST|12345|US|20%|$200.00|VAT|200.00[]\n"
+	pdoc, err := Parse([]byte(bad98BI), ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse bad98BI: %v", err)
+	}
+	pFields := make(map[string]bool)
+	for _, d := range pdoc.Diagnostics {
+		if d.Code == "ERR_INVALID_DECIMAL" {
+			pFields[d.Field] = true
+		}
+	}
+	for _, want := range []string{"INVOICE_NET_TOTAL", "INVOICE_TAX_TOTAL", "LINE_ITEM_TAX_RATE", "LINE_ITEM_TAX_TOTAL"} {
+		if !pFields[want] {
+			t.Fatalf("missing ERR_INVALID_DECIMAL for pipe field %q; got fields=%v", want, pFields)
+		}
+	}
+
+	// ErrMalformedHeader must not echo raw line-1 content.
+	secretLine1 := "SECRET_BEARER_TOKEN_XYZ\nheader[]\n"
+	_, herr := ParsePipeDocument([]byte(secretLine1), Dialect1998B, ParseOptions{})
+	if !errors.Is(herr, ErrMalformedHeader) {
+		t.Fatalf("expected ErrMalformedHeader, got %v", herr)
+	}
+	if strings.Contains(herr.Error(), "SECRET_BEARER_TOKEN_XYZ") {
+		t.Fatalf("ErrMalformedHeader leaked raw line-1 text: %v", herr)
+	}
+}
