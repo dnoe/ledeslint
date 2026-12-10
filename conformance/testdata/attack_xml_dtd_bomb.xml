@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE lolz [
+  <!ENTITY lol "lol">
+  <!ENTITY lol1 "&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;">
+  <!ENTITY lol2 "&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;">
+]>
+<ledesxm xmlns="http://www.ledes.org/ledesxml2.1" version="2.1">
+  <firm>
+    <lf_id>94-3182910</lf_id>
+    <client>
+      <cl_id>ACME-01</cl_id>
+      <matter>
+        <lf_matter_id>M-ATTACK-1</lf_matter_id>
+        <invoice>
+          <invoice_info>
+            <inv_id>INV-DTD-BOMB</inv_id>
+            <inv_total_net_due>100.00</inv_total_net_due>
+          </invoice_info>
+          <fee type="F">
+            <line_item_number>1</line_item_number>
+            <charge_desc>&lol2;</charge_desc>
+            <units>1.0000</units>
+            <rate>100.0000</rate>
+            <total_amount>100.00</total_amount>
+          </fee>
+        </invoice>
+      </matter>
+    </client>
+  </firm>
+</ledesxm>

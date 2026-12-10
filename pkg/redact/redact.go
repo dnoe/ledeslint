@@ -1,0 +1,247 @@
+package redact
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"regexp"
+	"strings"
+	"unicode"
+
+	"github.com/dnoe/ledeslint/pkg/frame"
+)
+
+// Options configures deterministic privilege-safe redaction.
+type Options struct {
+	Salt string
+}
+
+var (
+	subTimePattern = regexp.MustCompile(`^\(\d+(?:\.\d+)?\)$`)
+	actionVerbs    = []string{"Draft", "Analyze", "Prepare", "Evaluate", "Revise", "Examine", "Compile", "Assess"}
+	neutralWords   = []string{"matter", "record", "filing", "clause", "issue", "section", "document", "motion", "brief", "schedule", "notice", "memorandum", "submission", "counsel", "evidence", "protocol"}
+)
+
+var vagueStopPhrases = map[string]bool{
+	"review file":         true,
+	"attention to matter": true,
+	"trial prep":          true,
+	"work on file":        true,
+	"telephone call":      true,
+}
+
+func hashToken(salt, kind, val string) []byte {
+	h := sha256.New()
+	h.Write([]byte(salt))
+	h.Write([]byte("|"))
+	h.Write([]byte(kind))
+	h.Write([]byte("|"))
+	h.Write([]byte(strings.TrimSpace(val)))
+	return h.Sum(nil)
+}
+
+func maskID(salt, kind, prefix, val string) string {
+	if strings.TrimSpace(val) == "" {
+		return ""
+	}
+	sum := hashToken(salt, kind, val)
+	return prefix + "-" + strings.ToUpper(hex.EncodeToString(sum[:3]))
+}
+
+func maskText(salt, kind, prefix, val string) string {
+	if strings.TrimSpace(val) == "" {
+		return ""
+	}
+	sum := hashToken(salt, kind, val)
+	return prefix + " " + strings.ToUpper(hex.EncodeToString(sum[:2]))
+}
+
+// RedactNarrative masks privileged work-product words inside a narrative while preserving
+// exact ';', '.', ',' clause boundaries, '(0.x)' sub-time markers, token counts, and action-verb slots.
+func RedactNarrative(salt, desc string) string {
+	trimmed := strings.TrimSpace(desc)
+	if trimmed == "" {
+		return ""
+	}
+	lowerNorm := strings.ToLower(strings.TrimRight(trimmed, ".!;"))
+	if vagueStopPhrases[lowerNorm] {
+		return desc
+	}
+
+	// Tokenize preserving whitespace and ';' / '.' / ',' clause delimiters.
+	var out strings.Builder
+	out.Grow(len(desc))
+
+	clauseStart := true
+	i := 0
+	for i < len(desc) {
+		ch := desc[i]
+		if ch == ' ' || ch == '\t' {
+			out.WriteByte(ch)
+			i++
+			continue
+		}
+		if ch == ';' || ch == '.' || ch == ',' {
+			out.WriteByte(ch)
+			if ch == ';' || ch == '.' {
+				clauseStart = true
+			}
+			i++
+			continue
+		}
+
+		// Read contiguous non-whitespace token up to whitespace or trailing clause delimiter
+		j := i
+		for j < len(desc) && desc[j] != ' ' && desc[j] != '\t' {
+			j++
+		}
+		tok := desc[i:j]
+		i = j
+
+		// Strip trailing ; , . (unless tok is a sub-time marker like (0.8) or ends with ).)
+		trail := ""
+		core := tok
+		for len(core) > 0 {
+			last := core[len(core)-1]
+			if last == ';' || last == ',' || last == '.' {
+				trail = string(last) + trail
+				core = core[:len(core)-1]
+			} else {
+				break
+			}
+		}
+
+		if core == "" {
+			out.WriteString(trail)
+			if strings.ContainsAny(trail, ";.") {
+				clauseStart = true
+			}
+			continue
+		}
+
+		// Preserve (0.x) sub-time markers verbatim
+		if subTimePattern.MatchString(core) {
+			out.WriteString(core)
+			out.WriteString(trail)
+			if strings.ContainsAny(trail, ";.") {
+				clauseStart = true
+			}
+			continue
+		}
+
+		// Preserve pure short function words/prepositions that carry no privilege PII
+		lowCore := strings.ToLower(core)
+		if isNeutralConnector(lowCore) {
+			out.WriteString(core)
+			out.WriteString(trail)
+			if strings.ContainsAny(trail, ";.") {
+				clauseStart = true
+			}
+			continue
+		}
+
+		sum := hashToken(salt, "word", lowCore)
+		idx := int(sum[0])
+		var rep string
+		if clauseStart {
+			rep = actionVerbs[idx%len(actionVerbs)]
+			clauseStart = false
+		} else {
+			rep = neutralWords[idx%len(neutralWords)]
+			if len(core) > 0 && unicode.IsUpper(rune(core[0])) && !strings.HasPrefix(rep, "(") {
+				rep = strings.ToUpper(rep[:1]) + rep[1:]
+			}
+		}
+		out.WriteString(rep)
+		out.WriteString(trail)
+		if strings.ContainsAny(trail, ";.") {
+			clauseStart = true
+		}
+	}
+
+	return out.String()
+}
+
+func isNeutralConnector(w string) bool {
+	switch w {
+	case "to", "for", "of", "in", "on", "with", "and", "or", "re", "re:", "per", "by", "from", "the", "a", "an", "as", "at":
+		return true
+	default:
+		return false
+	}
+}
+
+// RedactDocument returns a redacted copy of a parsed Document AST, preserving all math,
+// UTBMS codes, dates, currency, clause boundaries, and (0.x) sub-time markers.
+func RedactDocument(doc *frame.Document, opts Options) *frame.Document {
+	if doc == nil {
+		return nil
+	}
+	cp := *doc
+	cp.Invoices = make([]frame.Invoice, len(doc.Invoices))
+	for i, inv := range doc.Invoices {
+		rInv := inv
+		rInv.ClientID = maskID(opts.Salt, "client_id", "CL", inv.ClientID)
+		rInv.ClientName = maskText(opts.Salt, "client_name", "Client Entity", inv.ClientName)
+		rInv.ClientTaxID = maskID(opts.Salt, "tax_id", "TAX", inv.ClientTaxID)
+		if rInv.ClientAddress1 != "" {
+			rInv.ClientAddress1 = "100 Redacted Plaza"
+		}
+		if rInv.ClientAddress2 != "" {
+			rInv.ClientAddress2 = "Suite 100"
+		}
+		if rInv.ClientCity != "" {
+			rInv.ClientCity = "Metropolis"
+		}
+		rInv.LawFirmID = maskID(opts.Salt, "firm_id", "LF", inv.LawFirmID)
+		rInv.LawFirmName = maskText(opts.Salt, "firm_name", "Law Firm", inv.LawFirmName)
+		rInv.LawFirmRegNum = maskID(opts.Salt, "firm_reg", "REG", inv.LawFirmRegNum)
+		if rInv.LawFirmAddress1 != "" {
+			rInv.LawFirmAddress1 = "200 Counsel Way"
+		}
+		if rInv.LawFirmAddress2 != "" {
+			rInv.LawFirmAddress2 = "Floor 10"
+		}
+		if rInv.LawFirmCity != "" {
+			rInv.LawFirmCity = "Metropolis"
+		}
+		rInv.LawFirmMatterID = maskID(opts.Salt, "lf_matter_id", "LFM", inv.LawFirmMatterID)
+		rInv.ClientMatterID = maskID(opts.Salt, "cl_matter_id", "CLM", inv.ClientMatterID)
+		rInv.MatterName = maskText(opts.Salt, "matter_name", "Matter", inv.MatterName)
+		rInv.MatterTaxID = maskID(opts.Salt, "matter_tax", "MTAX", inv.MatterTaxID)
+		rInv.PONumber = maskID(opts.Salt, "po_number", "PO", inv.PONumber)
+		rInv.Description = RedactNarrative(opts.Salt, inv.Description)
+
+		rInv.LineItems = make([]frame.LineItem, len(inv.LineItems))
+		for j, li := range inv.LineItems {
+			rLi := li
+			rLi.TimekeeperID = maskID(opts.Salt, "tk_id", "TK", li.TimekeeperID)
+			if li.TimekeeperName != "" {
+				rLi.TimekeeperName = maskText(opts.Salt, "tk_name", "Timekeeper", li.TimekeeperName)
+			}
+			if li.TimekeeperFirst != "" {
+				rLi.TimekeeperFirst = "Counsel"
+			}
+			if li.TimekeeperLast != "" {
+				sum := hashToken(opts.Salt, "tk_last", li.TimekeeperLast)
+				rLi.TimekeeperLast = strings.ToUpper(hex.EncodeToString(sum[:2]))
+			}
+			rLi.Description = RedactNarrative(opts.Salt, li.Description)
+			rInv.LineItems[j] = rLi
+		}
+		cp.Invoices[i] = rInv
+	}
+	return &cp
+}
+
+// Redact parses raw LEDES bytes, redacts privileged fields, and serializes back to the original dialect.
+func Redact(raw []byte, opts Options) ([]byte, error) {
+	doc, err := frame.Parse(raw, frame.ParseOptions{
+		RepairMojibake: false,
+		RepairPipes:    false,
+	})
+	if err != nil {
+		return nil, err
+	}
+	redacted := RedactDocument(doc, opts)
+	return frame.Format(redacted, doc.Dialect)
+}

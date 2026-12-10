@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ledesxm xmlns="http://www.ledes.org/ledesxml2.1" version="2.1">
+  <firm>
+    <lf_id>94-3182910</lf_id>
+    <lf_name>Vance Sterling LLP</lf_name>
+    <lf_tax_id>DE298765432</lf_tax_id>
+    <client>
+      <cl_id>ACME-EU</cl_id>
+      <cl_name>Acme Europe GmbH</cl_name>
+      <cl_tax_id>FR40303265045</cl_tax_id>
+      <matter>
+        <lf_matter_id>M-2026-XML-1</lf_matter_id>
+        <cl_matter_id>CLM-XML-901</cl_matter_id>
+        <matter_name>Cross-Border Discovery</matter_name>
+        <matter_tax_id>DE298765432</matter_tax_id>
+        <po_number>PO-XML-2026</po_number>
+        <invoice>
+          <invoice_info>
+            <inv_id>INV-XML21-3001</inv_id>
+            <inv_date>2026-11-30</inv_date>
+            <inv_start_date>2026-11-01</inv_start_date>
+            <inv_end_date>2026-11-30</inv_end_date>
+            <inv_currency>EUR</inv_currency>
+            <inv_desc>Cross-border discovery and deposition transcripts</inv_desc>
+            <inv_net_total>1250.00</inv_net_total>
+            <inv_tax_total>250.00</inv_tax_total>
+            <inv_total_net_due>1500.00</inv_total_net_due>
+            <regulatory_statement>Reverse Charge EU VAT Art. 196</regulatory_statement>
+            <extend_header vendor="legaltracker" app="billing" sequence="1" name="matter_phase">discovery</extend_header>
+          </invoice_info>
+          <fee type="F">
+            <line_item_number>1</line_item_number>
+            <charge_date>2026-11-15</charge_date>
+            <tk_id>TK-104</tk_id>
+            <tk_name>J. Vance</tk_name>
+            <tk_level>PT</tk_level>
+            <task_code>L310</task_code>
+            <activity_code>A103</activity_code>
+            <charge_desc>Draft European discovery memorandum and review exhibits (2.0).</charge_desc>
+            <units>2.0000</units>
+            <rate>500.0000</rate>
+            <total_amount>1000.00</total_amount>
+            <tax>
+              <tx_rate>0.200000</tx_rate>
+              <tx_amt>200.00</tx_amt>
+              <tx_type>VAT</tx_type>
+            </tax>
+          </fee>
+          <expense type="E">
+            <line_item_number>2</line_item_number>
+            <charge_date>2026-11-20</charge_date>
+            <expense_code>E115</expense_code>
+            <charge_desc>Certified deposition transcript delivery for Brussels witness.</charge_desc>
+            <units>1.0000</units>
+            <rate>250.0000</rate>
+            <total_amount>250.00</total_amount>
+            <tax>
+              <tx_rate>0.200000</tx_rate>
+              <tx_amt>50.00</tx_amt>
+              <tx_type>VAT</tx_type>
+            </tax>
+          </expense>
+        </invoice>
+      </matter>
+    </client>
+  </firm>
+</ledesxm>
