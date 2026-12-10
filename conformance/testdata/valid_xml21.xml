@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<ledesxm xmlns="http://www.ledes.org/ledesxml2.1" version="2.1">
+<ledesxmlebilling2.1 xmlns="http://www.ledes.org/ledes21.xsd" version="2.1">
   <firm>
     <lf_id>94-3182910</lf_id>
     <lf_name>Vance Sterling LLP</lf_name>
@@ -64,4 +64,4 @@
       </matter>
     </client>
   </firm>
-</ledesxm>
+</ledesxmlebilling2.1>

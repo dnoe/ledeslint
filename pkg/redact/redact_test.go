@@ -49,3 +49,70 @@ func TestPrivilegeSafeMathPreservingRedactor(t *testing.T) {
 		t.Fatalf("token count altered: got %d, want %d (%q)", len(strings.Fields(li.Description)), len(strings.Fields("Draft responses to Acme merger interrogatories (1.6); confer with Jane Doe re whistleblower hold (0.8).")), li.Description)
 	}
 }
+
+func TestRedactCompletenessUTF8AndAbbreviations(t *testing.T) {
+	// Abbreviations like U.S., Inc., Corp., LLC., v., Sec., No. must NOT reset clauseStart to an action verb.
+	nar := RedactNarrative("s1", "Analyze U.S. Inc. Corp. LLC. v. Sec. No. 5 and étude Élysée filing.")
+	toks := strings.Fields(nar)
+	if len(toks) != 13 {
+		t.Fatalf("token count altered: got %d (%q)", len(toks), nar)
+	}
+	// First token is an action verb; tokens right after U.S., Inc., Corp., LLC., v., Sec., No. must NOT be action verbs!
+	actionSet := map[string]bool{"Draft": true, "Analyze": true, "Prepare": true, "Evaluate": true, "Revise": true, "Examine": true, "Compile": true, "Assess": true}
+	for i := 1; i < len(toks); i++ {
+		w := strings.TrimRight(toks[i], ".,;")
+		if actionSet[w] {
+			t.Fatalf("abbreviation prematurely triggered clauseStart action verb %q at token %d in %q", w, i, nar)
+		}
+	}
+	// Lowercase UTF-8 "étude" (toks[10]) must stay lowercase; uppercase UTF-8 "Élysée" (toks[11]) must be capitalized.
+	if w := toks[10]; w[0] < 'a' || w[0] > 'z' {
+		t.Fatalf("lowercase UTF-8 word turned uppercase: %q in %q", w, nar)
+	}
+	if w := toks[11]; w[0] < 'A' || w[0] > 'Z' {
+		t.Fatalf("uppercase UTF-8 word not capitalized: %q in %q", w, nar)
+	}
+
+	// InvoiceNumber, postcodes, RegulatoryStatements, and ExtendHeaders[].Value must be masked.
+	xmlIn := `<?xml version="1.0" encoding="UTF-8"?>
+<ledesxmlebilling2.1 xmlns="http://www.ledes.org/ledes21.xsd" version="2.1">
+  <firm><lf_id>LF-SECRET</lf_id><zip>10001</zip><client><cl_id>CL-SECRET</cl_id><zip>60601</zip><matter><lf_matter_id>M-SECRET</lf_matter_id>
+    <invoice>
+      <invoice_info>
+        <inv_id>INV-SECRET-99</inv_id>
+        <inv_date>2026-11-30</inv_date>
+        <inv_start_date>2026-11-01</inv_start_date>
+        <inv_end_date>2026-11-30</inv_end_date>
+        <inv_currency>USD</inv_currency>
+        <inv_net_total>500.00</inv_net_total>
+        <inv_tax_total>0.00</inv_tax_total>
+        <inv_total_net_due>500.00</inv_total_net_due>
+        <regulatory_statement>SecretMergerDeal disclosure</regulatory_statement>
+        <extend_header vendor="lt" name="project">FalconDealSecret</extend_header>
+      </invoice_info>
+      <fee type="F">
+        <line_item_number>1</line_item_number>
+        <charge_date>2026-11-15</charge_date>
+        <tk_id>TK-1</tk_id>
+        <tk_level>PT</tk_level>
+        <task_code>L310</task_code>
+        <activity_code>A103</activity_code>
+        <charge_desc>Review confidential brief.</charge_desc>
+        <units>1.0000</units>
+        <rate>500.0000</rate>
+        <total_amount>500.00</total_amount>
+      </fee>
+    </invoice>
+  </matter></client></firm>
+</ledesxmlebilling2.1>`
+	redOut, err := Redact([]byte(xmlIn), Options{Salt: "s"})
+	if err != nil {
+		t.Fatalf("Redact XML: %v", err)
+	}
+	rs := string(redOut)
+	for _, secret := range []string{"INV-SECRET-99", "10001", "60601", "SecretMergerDeal", "FalconDealSecret", "CL-SECRET", "LF-SECRET", "M-SECRET"} {
+		if strings.Contains(rs, secret) {
+			t.Fatalf("redacted XML leaked %q:\n%s", secret, rs)
+		}
+	}
+}

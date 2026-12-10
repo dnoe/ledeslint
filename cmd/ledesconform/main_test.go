@@ -32,14 +32,14 @@ func TestLedesConformOfflineTextAndJSON(t *testing.T) {
 
 	out.Reset()
 	errBuf.Reset()
-	if code := run([]string{"--offline", "--format", "json", "--filter", "valid_xml21"}, &out, &errBuf); code != 0 {
+	if code := run([]string{"--offline", "--format", "json", "--filter", "valid_xml21_jpy_currency_order"}, &out, &errBuf); code != 0 {
 		t.Fatalf("--offline --format json failed (code=%d): %s", code, errBuf.String())
 	}
 	var rep conformance.SuiteReport
 	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
 		t.Fatalf("invalid json output: %v\n%s", err, out.String())
 	}
-	if rep.Passed != 1 || rep.Failed != 0 || len(rep.Results) != 1 || rep.Results[0].Name != "offline/valid_xml21" {
+	if rep.Passed != 1 || rep.Failed != 0 || len(rep.Results) != 1 || rep.Results[0].Name != "offline/valid_xml21_jpy_currency_order" {
 		t.Fatalf("unexpected filtered report: %+v", rep)
 	}
 }

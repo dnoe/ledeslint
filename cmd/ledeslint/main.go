@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -21,7 +22,7 @@ import (
 )
 
 var (
-	version = "0.1.1"
+	version = "0.1.3"
 	commit  = "dev"
 )
 
@@ -73,13 +74,13 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, `ledeslint — Zero-dependency LEDES 1998B/98BI/XML validator, UTBMS linter, privilege-safe redactor & MCP server
 
 Usage:
-  ledeslint check [--json] [--repair mojibake,pipes] [--strict-utbms] [file]
+  ledeslint check [--json] [--profile NAME] [--rounding half_up|half_even] [--repair mojibake,pipes] [--strict-utbms] [file]
   ledeslint fmt [--target 1998b|98bi|98bi_v2|xml20|xml21] [--repair mojibake,pipes] [-o out] [file]
   ledeslint explain [--json] <query>
   ledeslint redact [--salt STR] [-o out] [file]
   ledeslint parse --api [--profile NAME] [--repair LIST] [--endpoint URL] [--spend-cap USD] [file]
   ledeslint generate --api [--target DIALECT] [--profile NAME] [--endpoint URL] [--spend-cap USD] [file.json]
-  ledeslint convert --api --target DIALECT [--profile NAME] [--repair LIST] [--endpoint URL] [--spend-cap USD] [file]
+  ledeslint convert --api [--target DIALECT|--to DIALECT] [--currency CUR] [--tax-rate DEC] [--profile NAME] [--repair LIST] [--endpoint URL] [--spend-cap USD] [-o out] [file]
   ledeslint mcp
   ledeslint version
 
@@ -138,82 +139,240 @@ func parseTargetDialect(raw string) (frame.Dialect, error) {
 	}
 }
 
+type checkProfile struct {
+	ID                   string
+	Name                 string
+	RequireUTBMS         bool
+	RequireIFIEZeroUnits bool
+	RequireIFIEOneUnit   bool
+	CheckTenthHours      bool
+	CheckBlockBilling    bool
+	CheckVagueNarrative  bool
+	CheckDuplicates      bool
+}
+
+func resolveCheckProfile(raw string) (checkProfile, error) {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	norm = strings.ReplaceAll(norm, "-", "")
+	norm = strings.ReplaceAll(norm, "_", "")
+	norm = strings.ReplaceAll(norm, " ", "")
+	switch norm {
+	case "", "standard", "default":
+		return checkProfile{ID: "standard", Name: "Standard LEDES"}, nil
+	case "legaltracker", "serengeti", "lt":
+		return checkProfile{
+			ID:                  "legaltracker",
+			Name:                "Thomson Reuters Legal Tracker",
+			RequireUTBMS:        true,
+			RequireIFIEOneUnit:  true,
+			CheckTenthHours:     true,
+			CheckBlockBilling:   true,
+			CheckVagueNarrative: true,
+			CheckDuplicates:     true,
+		}, nil
+	case "counsellink", "cl":
+		return checkProfile{
+			ID:                   "counsellink",
+			Name:                 "LexisNexis CounselLink",
+			RequireUTBMS:         true,
+			RequireIFIEZeroUnits: true,
+			CheckTenthHours:      true,
+			CheckBlockBilling:    true,
+			CheckVagueNarrative:  true,
+			CheckDuplicates:      true,
+		}, nil
+	case "tymetrix360", "tymetrix", "t360":
+		return checkProfile{
+			ID:                  "tymetrix360",
+			Name:                "Wolters Kluwer TyMetrix 360",
+			RequireUTBMS:        true,
+			CheckTenthHours:     true,
+			CheckBlockBilling:   true,
+			CheckVagueNarrative: true,
+			CheckDuplicates:     true,
+		}, nil
+	case "brightflag", "bf":
+		return checkProfile{
+			ID:                  "brightflag",
+			Name:                "Brightflag AI OCG Engine",
+			CheckTenthHours:     true,
+			CheckBlockBilling:   true,
+			CheckVagueNarrative: true,
+			CheckDuplicates:     true,
+		}, nil
+	default:
+		return checkProfile{}, fmt.Errorf("unknown profile %q (expected standard, legaltracker, counsellink, tymetrix360, or brightflag)", raw)
+	}
+}
+
+func parseRoundingFlag(raw string) (frame.RoundingMode, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "half_up", "half-up":
+		return frame.RoundingHalfUp, nil
+	case "half_even", "half-even", "bankers":
+		return frame.RoundingHalfEven, nil
+	default:
+		return "", fmt.Errorf("unknown rounding mode %q (expected half_up or half_even)", raw)
+	}
+}
+
+var (
+	subAllocTimePattern = regexp.MustCompile(`\(\s*\d+\.\d+(?:\s*(?:hrs?|hours?|h))?\s*\)`)
+	vagueStopPhrases    = map[string]bool{
+		"review file":           true,
+		"attention to matter":   true,
+		"trial prep":            true,
+		"work on file":          true,
+		"telephone call":        true,
+		"review correspondence": true,
+		"status conference":     true,
+		"legal research":        true,
+		"document review":       true,
+		"matter management":     true,
+	}
+)
+
+func isBlockBilledDesc(desc string) bool {
+	parts := strings.Split(desc, ";")
+	nonEmpty := 0
+	withSubAlloc := 0
+	for _, p := range parts {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			continue
+		}
+		nonEmpty++
+		if subAllocTimePattern.MatchString(trimmed) {
+			withSubAlloc++
+		}
+	}
+	if nonEmpty < 2 {
+		return false
+	}
+	return withSubAlloc < nonEmpty
+}
+
+func isVagueDesc(desc string) bool {
+	trimmed := strings.TrimSpace(desc)
+	if trimmed == "" {
+		return true
+	}
+	norm := strings.ToLower(strings.TrimRight(trimmed, ".!;"))
+	if vagueStopPhrases[norm] {
+		return true
+	}
+	return len(strings.Fields(trimmed)) < 4
+}
+
 func checkDocument(raw []byte, opts frame.ParseOptions, strictUTBMS bool) (*frame.Document, []frame.Diagnostic, error) {
+	return checkDocumentWithProfile(raw, opts, strictUTBMS, checkProfile{ID: "standard", Name: "Standard LEDES"})
+}
+
+func checkDocumentWithProfile(raw []byte, opts frame.ParseOptions, strictUTBMS bool, prof checkProfile) (*frame.Document, []frame.Diagnostic, error) {
 	doc, err := frame.Parse(raw, opts)
 	if err != nil {
 		return nil, nil, err
 	}
 	diags := append([]frame.Diagnostic(nil), doc.Diagnostics...)
+	diags = append(diags, frame.ValidateMath(doc, opts.Rounding)...)
+
+	requireUTBMS := strictUTBMS || prof.RequireUTBMS
 	for _, inv := range doc.Invoices {
-		if inv.ReportedTotalConflict {
-			diags = append(diags, frame.Diagnostic{
-				Severity: "error",
-				Code:     "ERR_HEADER_SUM_MISMATCH",
-				Field:    "INVOICE_TOTAL",
-				Message:  fmt.Sprintf("invoice %s has inconsistent INVOICE_TOTAL values across rows", inv.InvoiceNumber),
-			})
-		}
-		if inv.BillingStartDate != "" && inv.BillingEndDate != "" && inv.InvoiceDate != "" {
-			if inv.BillingEndDate > inv.InvoiceDate {
-				diags = append(diags, frame.Diagnostic{
-					Severity: "error",
-					Code:     "ERR_DATE_OUT_OF_PERIOD",
-					Field:    "BILLING_END_DATE",
-					Message:  fmt.Sprintf("invoice %s BILLING_END_DATE (%s) exceeds INVOICE_DATE (%s)", inv.InvoiceNumber, inv.BillingEndDate, inv.InvoiceDate),
-				})
-			}
-		}
-		var sumLines int64
+		seenEntries := make(map[string]int, len(inv.LineItems))
 		for _, li := range inv.LineItems {
-			sumLines += li.ReportedTotalMinor
-			if li.ComputedTotalMinor != li.ReportedTotalMinor {
-				diff := li.ReportedTotalMinor - li.ComputedTotalMinor
-				diags = append(diags, frame.Diagnostic{
-					Severity: "error",
-					Code:     "ERR_LINE_MATH_MISMATCH",
-					Line:     li.RowIndex,
-					Field:    "LINE_ITEM_TOTAL",
-					Message: fmt.Sprintf("line %d (%s): computed %s != reported %s (delta %s %s)",
-						li.LineNumber, inv.Currency,
-						frame.FormatMinor(li.ComputedTotalMinor, inv.MinorScale),
-						frame.FormatMinor(li.ReportedTotalMinor, inv.MinorScale),
-						frame.FormatMinor(diff, inv.MinorScale), inv.Currency),
-				})
+			lineNo := li.RowIndex
+			if lineNo <= 0 {
+				lineNo = li.LineNumber
 			}
-			for _, ci := range utbms.ValidateLineCodes(li.Type, li.TaskCode, li.ActivityCode, li.ExpenseCode, li.TimekeeperClass, strictUTBMS) {
+			for _, ci := range utbms.ValidateLineCodesWithTimekeeper(li.Type, li.TaskCode, li.ActivityCode, li.ExpenseCode, li.TimekeeperID, li.TimekeeperClass, requireUTBMS) {
+				sev := ci.Severity
+				if sev == "" {
+					sev = "error"
+				}
 				diags = append(diags, frame.Diagnostic{
-					Severity: "error",
+					Severity: sev,
 					Code:     ci.Code,
-					Line:     li.RowIndex,
+					Line:     lineNo,
 					Field:    ci.Field,
 					Message:  ci.Message,
 				})
 			}
-			if li.Date != "" && inv.BillingStartDate != "" && inv.BillingEndDate != "" {
-				if li.Date < inv.BillingStartDate || li.Date > inv.BillingEndDate {
+
+			upperType := strings.ToUpper(strings.TrimSpace(li.Type))
+			if upperType == "IF" || upperType == "IE" {
+				if prof.RequireIFIEZeroUnits && li.UnitsE4 != 0 {
 					diags = append(diags, frame.Diagnostic{
 						Severity: "error",
-						Code:     "ERR_DATE_OUT_OF_PERIOD",
-						Line:     li.RowIndex,
-						Field:    "LINE_ITEM_DATE",
-						Message:  fmt.Sprintf("line %d date %s outside billing period [%s, %s]", li.LineNumber, li.Date, inv.BillingStartDate, inv.BillingEndDate),
+						Code:     "ERR_IF_IE_MISSING_ZERO_UNITS",
+						Line:     lineNo,
+						Field:    "LINE_ITEM_NUMBER_OF_UNITS",
+						Message:  fmt.Sprintf("%s requires invoice-level adjustment (%s) to carry 0 units (got %s)", prof.Name, upperType, frame.FormatScaledE4(li.UnitsE4)),
+					})
+				}
+				if prof.RequireIFIEOneUnit && li.UnitsE4 != 10000 {
+					diags = append(diags, frame.Diagnostic{
+						Severity: "error",
+						Code:     "ERR_IF_IE_MISSING_ZERO_UNITS",
+						Line:     lineNo,
+						Field:    "LINE_ITEM_NUMBER_OF_UNITS",
+						Message:  fmt.Sprintf("%s requires invoice-level adjustment (%s) to carry 1.0000 unit (got %s)", prof.Name, upperType, frame.FormatScaledE4(li.UnitsE4)),
 					})
 				}
 			}
-		}
-		expectedInvTotal := sumLines + inv.ComputedTaxMinor
-		if inv.ReportedTotalRaw != "" && expectedInvTotal != inv.ReportedTotalMinor {
-			// Also allow net-only match if reported tax was included in header tax total
-			if sumLines+inv.ReportedTaxTotalMinor != inv.ReportedTotalMinor {
-				diags = append(diags, frame.Diagnostic{
-					Severity: "error",
-					Code:     "ERR_HEADER_SUM_MISMATCH",
-					Field:    "INVOICE_TOTAL",
-					Message: fmt.Sprintf("invoice %s: sum(lines)+tax (%s) != reported INVOICE_TOTAL (%s)",
-						inv.InvoiceNumber,
-						frame.FormatMinor(expectedInvTotal, inv.MinorScale),
-						frame.FormatMinor(inv.ReportedTotalMinor, inv.MinorScale)),
-				})
+
+			if upperType == "F" {
+				if prof.CheckTenthHours && li.UnitsE4%1000 != 0 {
+					diags = append(diags, frame.Diagnostic{
+						Severity: "warning",
+						Code:     "WARN_NON_TENTH_INCREMENT",
+						Line:     lineNo,
+						Field:    "LINE_ITEM_NUMBER_OF_UNITS",
+						Message:  fmt.Sprintf("Fee entry uses %s units; OCG profiles require 0.1000 tenth-hour increments.", frame.FormatScaledE4(li.UnitsE4)),
+					})
+				}
+				if prof.CheckBlockBilling && li.UnitsE4 >= 10000 && isBlockBilledDesc(li.Description) {
+					diags = append(diags, frame.Diagnostic{
+						Severity: "warning",
+						Code:     "WARN_BLOCK_BILLING",
+						Line:     lineNo,
+						Field:    "LINE_ITEM_DESCRIPTION",
+						Message:  "Fee entry >= 1.0h combines multiple semicolon-separated tasks without itemized (0.x) time sub-allocations.",
+					})
+				}
+				if prof.CheckVagueNarrative && isVagueDesc(li.Description) {
+					diags = append(diags, frame.Diagnostic{
+						Severity: "warning",
+						Code:     "WARN_VAGUE_NARRATIVE",
+						Line:     lineNo,
+						Field:    "LINE_ITEM_DESCRIPTION",
+						Message:  "Fee narrative is under 4 words or uses a generic OCG stop-phrase.",
+					})
+				}
+			}
+
+			if prof.CheckDuplicates && (upperType == "F" || upperType == "E") {
+				normDesc := strings.Join(strings.Fields(strings.ToLower(li.Description)), " ")
+				dupKey := fmt.Sprintf("%s|%s|%s|%d|%s|%s|%d|%s",
+					upperType,
+					strings.TrimSpace(li.TimekeeperID),
+					strings.TrimSpace(li.Date),
+					li.UnitsE4,
+					strings.ToUpper(strings.TrimSpace(li.TaskCode)),
+					strings.ToUpper(strings.TrimSpace(li.ExpenseCode)),
+					li.ReportedTotalMinor,
+					normDesc,
+				)
+				if prevLine, dup := seenEntries[dupKey]; dup {
+					diags = append(diags, frame.Diagnostic{
+						Severity: "warning",
+						Code:     "WARN_DUPLICATE_TIME_ENTRY",
+						Line:     lineNo,
+						Field:    "LINE_ITEM_DESCRIPTION",
+						Message:  fmt.Sprintf("Potential duplicate %s entry matching line %d.", upperType, prevLine),
+					})
+				} else {
+					seenEntries[dupKey] = li.LineNumber
+				}
 			}
 		}
 	}
@@ -233,9 +392,21 @@ func cmdCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("check", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	jsonOut := fs.Bool("json", false, "output JSON diagnostics")
+	profileFlag := fs.String("profile", "standard", "portal profile (standard, legaltracker, counsellink, tymetrix360, brightflag)")
+	roundingFlag := fs.String("rounding", "half_up", "rounding mode (half_up, half_even)")
 	repair := fs.String("repair", "none", "comma-separated repairs: mojibake,pipes,all,none")
 	strictUTBMS := fs.Bool("strict-utbms", false, "require UTBMS task/activity/expense codes on all F/E lines")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	prof, pErr := resolveCheckProfile(*profileFlag)
+	if pErr != nil {
+		fmt.Fprintf(stderr, "%v\n", pErr)
+		return 2
+	}
+	roundingMode, rErr := parseRoundingFlag(*roundingFlag)
+	if rErr != nil {
+		fmt.Fprintf(stderr, "%v\n", rErr)
 		return 2
 	}
 	raw, err := readInput(fs.Args(), stdin)
@@ -244,10 +415,11 @@ func cmdCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 2
 	}
 	repMoji, repPipes := parseRepairFlags(*repair)
-	doc, diags, err := checkDocument(raw, frame.ParseOptions{
+	doc, diags, err := checkDocumentWithProfile(raw, frame.ParseOptions{
 		RepairMojibake: repMoji,
 		RepairPipes:    repPipes,
-	}, *strictUTBMS)
+		Rounding:       roundingMode,
+	}, *strictUTBMS, prof)
 	if err != nil {
 		if *jsonOut {
 			_ = json.NewEncoder(stdout).Encode(map[string]any{
@@ -452,11 +624,15 @@ func cmdConvert(args []string, stdin io.Reader, stdout, stderr io.Writer, httpCl
 	fs := flag.NewFlagSet("convert", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	useAPI := fs.Bool("api", false, "call hosted api.ledeshook.dev /v1/convert")
-	target := fs.String("target", "98bi_v2", "target dialect (1998b, 98bi_v2, xml21)")
+	target := fs.String("target", "", "target dialect (1998b, 98bi, 98bi_v2, xml20, xml21)")
+	toAlias := fs.String("to", "", "alias for --target")
+	currency := fs.String("currency", "", "optional ISO 4217 currency overlay")
+	taxRate := fs.String("tax-rate", "", "optional default tax rate overlay (e.g. 0.200000)")
 	profile := fs.String("profile", "legaltracker", "portal profile")
 	repair := fs.String("repair", "none", "repair flags")
 	endpoint := fs.String("endpoint", "", "API base URL")
 	spendCap := fs.String("spend-cap", "", "optional X-Spend-Cap-USD header")
+	outPath := fs.String("o", "", "output file path")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -464,16 +640,43 @@ func cmdConvert(args []string, stdin io.Reader, stdout, stderr io.Writer, httpCl
 		fmt.Fprintln(stderr, "ledeslint convert requires --api")
 		return 2
 	}
+	effectiveTarget := strings.TrimSpace(*target)
+	if strings.TrimSpace(*toAlias) != "" {
+		if effectiveTarget != "" && !strings.EqualFold(effectiveTarget, strings.TrimSpace(*toAlias)) {
+			fmt.Fprintln(stderr, "conflicting --target and --to flags")
+			return 2
+		}
+		effectiveTarget = strings.TrimSpace(*toAlias)
+	}
+	if effectiveTarget == "" {
+		effectiveTarget = "98bi_v2"
+	}
 	raw, err := readInput(fs.Args(), stdin)
 	if err != nil {
 		fmt.Fprintf(stderr, "read error: %v\n", err)
 		return 2
 	}
 	q := url.Values{}
-	q.Set("target", *target)
+	q.Set("target", effectiveTarget)
 	q.Set("profile", *profile)
 	q.Set("repair", *repair)
-	return callHostedAPI(apiEndpoint(*endpoint)+"/v1/convert?"+q.Encode(), "text/plain; charset=utf-8", raw, *spendCap, stdout, stderr, httpClient)
+	if strings.TrimSpace(*currency) != "" {
+		q.Set("currency", strings.TrimSpace(*currency))
+	}
+	if strings.TrimSpace(*taxRate) != "" {
+		q.Set("tax_rate", strings.TrimSpace(*taxRate))
+	}
+	var respBuf bytes.Buffer
+	code := callHostedAPI(apiEndpoint(*endpoint)+"/v1/convert?"+q.Encode(), "text/plain; charset=utf-8", raw, *spendCap, &respBuf, stderr, httpClient)
+	if code == 0 {
+		if wErr := writeOutput(*outPath, respBuf.Bytes(), stdout); wErr != nil {
+			fmt.Fprintf(stderr, "write error: %v\n", wErr)
+			return 2
+		}
+		return 0
+	}
+	_, _ = stdout.Write(respBuf.Bytes())
+	return code
 }
 
 func callHostedAPI(reqURL, contentType string, body []byte, spendCap string, stdout, stderr io.Writer, httpClient *http.Client) int {
@@ -533,28 +736,79 @@ type mcpError struct {
 	Message string `json:"message"`
 }
 
-func cmdMCP(stdin io.Reader, stdout, stderr io.Writer, httpClient *http.Client) int {
-	scanner := bufio.NewScanner(stdin)
-	scanner.Buffer(make([]byte, 0, 64*1024), 16<<20)
-	enc := json.NewEncoder(stdout)
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
+const maxMCPMessageBytes = 16 << 20
+
+func readMCPMessage(r *bufio.Reader) ([]byte, bool, error) {
+	for {
+		line, err := r.ReadString('\n')
+		if len(line) == 0 && err != nil {
+			return nil, false, err
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			if err != nil {
+				return nil, false, err
+			}
 			continue
 		}
-		resp, shouldReply := handleMCPMessage(line, httpClient)
+		if len(trimmed) >= 15 && strings.EqualFold(trimmed[:15], "Content-Length:") {
+			lenStr := strings.TrimSpace(trimmed[15:])
+			n, convErr := strconv.Atoi(lenStr)
+			if convErr != nil || n < 0 || n > maxMCPMessageBytes {
+				return nil, true, fmt.Errorf("invalid Content-Length %q", lenStr)
+			}
+			// Drain remaining header lines until blank line.
+			for {
+				hLine, hErr := r.ReadString('\n')
+				if strings.TrimSpace(hLine) == "" {
+					break
+				}
+				if hErr != nil {
+					return nil, true, hErr
+				}
+			}
+			payload := make([]byte, n)
+			if _, rErr := io.ReadFull(r, payload); rErr != nil {
+				return nil, true, rErr
+			}
+			return payload, true, nil
+		}
+		return []byte(trimmed), false, nil
+	}
+}
+
+func cmdMCP(stdin io.Reader, stdout, stderr io.Writer, httpClient *http.Client) int {
+	reader := bufio.NewReaderSize(stdin, 64*1024)
+	enc := json.NewEncoder(stdout)
+	for {
+		payload, framed, err := readMCPMessage(reader)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return 0
+			}
+			fmt.Fprintf(stderr, "mcp read error: %v\n", err)
+			return 1
+		}
+		resp, shouldReply := handleMCPMessage(payload, httpClient)
 		if shouldReply {
-			if err := enc.Encode(resp); err != nil {
-				fmt.Fprintf(stderr, "mcp write error: %v\n", err)
-				return 1
+			if framed {
+				b, mErr := json.Marshal(resp)
+				if mErr != nil {
+					fmt.Fprintf(stderr, "mcp marshal error: %v\n", mErr)
+					return 1
+				}
+				if _, wErr := fmt.Fprintf(stdout, "Content-Length: %d\r\n\r\n%s", len(b), b); wErr != nil {
+					fmt.Fprintf(stderr, "mcp write error: %v\n", wErr)
+					return 1
+				}
+			} else {
+				if wErr := enc.Encode(resp); wErr != nil {
+					fmt.Fprintf(stderr, "mcp write error: %v\n", wErr)
+					return 1
+				}
 			}
 		}
 	}
-	if err := scanner.Err(); err != nil && !errors.Is(err, io.EOF) {
-		fmt.Fprintf(stderr, "mcp read error: %v\n", err)
-		return 1
-	}
-	return 0
 }
 
 func handleMCPMessage(raw []byte, httpClient *http.Client) (mcpResponse, bool) {
@@ -623,7 +877,7 @@ func mcpToolsList() []map[string]any {
 		},
 		{
 			"name":        "ledes_explain",
-			"description": "Offline encyclopedia lookup for UTBMS task/activity/expense codes (L100-L500, C100-C400, P100-P800, B100-B400, IP100-IP500, A101-A111, E101-E124), timekeeper classes, adjustment types, and LEDES diagnostic codes.",
+			"description": "Offline encyclopedia lookup for UTBMS task/activity/expense codes (L100-L500, C100-C400, P100-P800, B100-B400, IP100-IP500, PA100-PA790, TR100-TR799, TM100-TM500, A101-A111, E101-E124), LEDES & LOC 2014 timekeeper classes, adjustment types, and LEDES diagnostic codes.",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"query"},

@@ -3,14 +3,17 @@ package utbms
 import "testing"
 
 func TestLookupAndValidateLineCodes(t *testing.T) {
-	for _, code := range []string{"L310", "C100", "P210", "B110", "IP300", "A103", "E112", "PT", "IF"} {
+	for _, code := range []string{
+		"L310", "C100", "P210", "B110", "IP300", "PA210", "PA790", "TR110", "TR799", "TM500",
+		"A103", "E112", "PT", "PARTNR", "ASSOC", "SRCOUN", "OFCOUN", "PARALG", "LEGASS", "LAWCLK", "STAFF", "OTHER", "LC", "SA", "SP", "IF",
+	} {
 		if _, ok := Lookup(code); !ok {
 			t.Fatalf("expected UTBMS code %s in dictionary", code)
 		}
 	}
 
-	if issues := ValidateLineCodes("F", "L310", "A103", "", "PT", true); len(issues) != 0 {
-		t.Fatalf("expected 0 issues for valid fee line, got %+v", issues)
+	if issues := ValidateLineCodes("F", "PA210", "A103", "", "PARTNR", true); len(issues) != 0 {
+		t.Fatalf("expected 0 issues for valid PA210/PARTNR fee line, got %+v", issues)
 	}
 
 	// Cross-contamination: Fee carrying E101
@@ -23,5 +26,17 @@ func TestLookupAndValidateLineCodes(t *testing.T) {
 	issues2 := ValidateLineCodes("E", "L310", "", "E101", "", true)
 	if len(issues2) == 0 || issues2[0].Code != "ERR_UTBMS_TYPE_MISMATCH" {
 		t.Fatalf("expected ERR_UTBMS_TYPE_MISMATCH for expense+task code, got %+v", issues2)
+	}
+
+	// IF/IE code validation and E timekeeper warning
+	if badIF := ValidateLineCodes("IF", "BADCODE", "", "", "", true); len(badIF) == 0 || badIF[0].Code != "ERR_UTBMS_TYPE_MISMATCH" {
+		t.Fatalf("expected ERR_UTBMS_TYPE_MISMATCH for invalid IF task code, got %+v", badIF)
+	}
+	if badIE := ValidateLineCodes("IE", "", "", "E999", "", true); len(badIE) == 0 || badIE[0].Code != "ERR_UTBMS_TYPE_MISMATCH" {
+		t.Fatalf("expected ERR_UTBMS_TYPE_MISMATCH for invalid IE expense code, got %+v", badIE)
+	}
+	warnE := ValidateLineCodesWithTimekeeper("E", "", "", "E112", "TK-1", "PT", true)
+	if len(warnE) != 2 || warnE[0].Severity != "warning" || warnE[0].Code != "WARN_EXPENSE_TIMEKEEPER" {
+		t.Fatalf("expected 2 WARN_EXPENSE_TIMEKEEPER warnings on E row with TK, got %+v", warnE)
 	}
 }

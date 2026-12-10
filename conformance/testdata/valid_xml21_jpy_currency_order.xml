@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ledesxmlebilling2.1 xmlns="http://www.ledes.org/ledes21.xsd" version="2.1">
+  <firm>
+    <lf_id>JP-LF-01</lf_id>
+    <lf_name>Tokyo IP Partners</lf_name>
+    <client>
+      <cl_id>ACME-JP</cl_id>
+      <cl_name>Acme Japan KK</cl_name>
+      <matter>
+        <lf_matter_id>M-JP-01</lf_matter_id>
+        <invoice>
+          <invoice_info>
+            <inv_id>INV-JP-1</inv_id>
+            <inv_date>2026-11-30</inv_date>
+            <inv_start_date>2026-11-01</inv_start_date>
+            <inv_end_date>2026-11-30</inv_end_date>
+            <inv_net_total>2500</inv_net_total>
+            <inv_tax_total>250</inv_tax_total>
+            <inv_total_net_due>2750</inv_total_net_due>
+            <inv_currency>JPY</inv_currency>
+          </invoice_info>
+          <fee type="F">
+            <line_item_number>1</line_item_number>
+            <charge_date>2026-11-15</charge_date>
+            <tk_id>TK-JP-1</tk_id>
+            <tk_name>K. Sato</tk_name>
+            <tk_level>PARTNR</tk_level>
+            <task_code>PA210</task_code>
+            <activity_code>A103</activity_code>
+            <charge_desc>Prepare JPO office action response and claim amendments (2.5).</charge_desc>
+            <units>2.5000</units>
+            <rate>1000.0000</rate>
+            <total_amount>2500</total_amount>
+            <tax>
+              <tx_rate>0.100000</tx_rate>
+              <tx_amt>250</tx_amt>
+              <tx_type>JCT</tx_type>
+            </tax>
+          </fee>
+        </invoice>
+      </matter>
+    </client>
+  </firm>
+</ledesxmlebilling2.1>

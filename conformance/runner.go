@@ -147,8 +147,13 @@ func evalOfflineCase(tc offlineCase, raw []byte) error {
 		if err != nil {
 			return fmt.Errorf("Parse: %w", err)
 		}
-		if len(doc.Diagnostics) > 0 {
-			return fmt.Errorf("expected 0 parse diagnostics, got %+v", doc.Diagnostics)
+		for _, diag := range doc.Diagnostics {
+			if diag.Severity == "error" || (!tc.AllowWarnings && diag.Severity == "warning") {
+				return fmt.Errorf("unexpected parse diagnostic: %+v", diag)
+			}
+		}
+		if tc.WantDiagCode != "" && !hasDiagCode(doc.Diagnostics, tc.WantDiagCode) {
+			return fmt.Errorf("expected diagnostic %s, got %+v", tc.WantDiagCode, doc.Diagnostics)
 		}
 		if err := verifyDocumentMathAndUTBMS(doc, true); err != nil {
 			return err
@@ -163,6 +168,11 @@ func evalOfflineCase(tc offlineCase, raw []byte) error {
 		}
 		if err := verifyDocumentMathAndUTBMS(reparsed, true); err != nil {
 			return fmt.Errorf("formatted roundtrip: %w", err)
+		}
+		if len(doc.Invoices) > 0 && len(reparsed.Invoices) > 0 && doc.Invoices[0].InvoiceTaxCurrency != "" {
+			if reparsed.Invoices[0].InvoiceTaxCurrency != doc.Invoices[0].InvoiceTaxCurrency {
+				return fmt.Errorf("formatted roundtrip lost InvoiceTaxCurrency: got %q, want %q", reparsed.Invoices[0].InvoiceTaxCurrency, doc.Invoices[0].InvoiceTaxCurrency)
+			}
 		}
 		redacted, err := redact.Redact(raw, redact.Options{Salt: "conformance-salt"})
 		if err != nil {
@@ -181,6 +191,50 @@ func evalOfflineCase(tc offlineCase, raw []byte) error {
 			}
 			if doc.Invoices[0].ClientID != "" && doc.Invoices[0].ClientID == redDoc.Invoices[0].ClientID {
 				return fmt.Errorf("redactor failed to mask ClientID %q", doc.Invoices[0].ClientID)
+			}
+			if doc.Invoices[0].InvoiceNumber != "" && doc.Invoices[0].InvoiceNumber == redDoc.Invoices[0].InvoiceNumber {
+				return fmt.Errorf("redactor failed to mask InvoiceNumber %q", doc.Invoices[0].InvoiceNumber)
+			}
+		}
+		return nil
+
+	case expectParseError:
+		_, perr := frame.Parse(raw, frame.ParseOptions{})
+		if perr == nil {
+			return fmt.Errorf("expected parse error %v, got nil", tc.WantErr)
+		}
+		if tc.WantErr != nil && !errors.Is(perr, tc.WantErr) {
+			return fmt.Errorf("Parse: expected %v, got %v", tc.WantErr, perr)
+		}
+		return nil
+
+	case expectDiagCodes:
+		doc, err := frame.Parse(raw, frame.ParseOptions{})
+		if err != nil {
+			return fmt.Errorf("Parse: %w", err)
+		}
+		diags := append([]frame.Diagnostic(nil), doc.Diagnostics...)
+		diags = append(diags, frame.ValidateMath(doc, frame.RoundingHalfUp)...)
+		for _, inv := range doc.Invoices {
+			for _, li := range inv.LineItems {
+				for _, iss := range utbms.ValidateLineCodesWithTimekeeper(li.Type, li.TaskCode, li.ActivityCode, li.ExpenseCode, li.TimekeeperID, li.TimekeeperClass, true) {
+					sev := iss.Severity
+					if sev == "" {
+						sev = "error"
+					}
+					diags = append(diags, frame.Diagnostic{
+						Severity: sev,
+						Code:     iss.Code,
+						Line:     li.RowIndex,
+						Field:    iss.Field,
+						Message:  iss.Message,
+					})
+				}
+			}
+		}
+		for _, wantCode := range tc.WantDiagCodes {
+			if !hasDiagCode(diags, wantCode) {
+				return fmt.Errorf("expected diagnostic code %q in %+v", wantCode, diags)
 			}
 		}
 		return nil
@@ -289,31 +343,18 @@ func verifyDocumentMathAndUTBMS(doc *frame.Document, strictUTBMS bool) error {
 			return fmt.Errorf("%s: %s", d.Code, d.Message)
 		}
 	}
+	for _, d := range frame.ValidateMath(doc, frame.RoundingHalfUp) {
+		if d.Severity == "error" {
+			return fmt.Errorf("%s: %s", d.Code, d.Message)
+		}
+	}
 	for _, inv := range doc.Invoices {
-		if inv.ReportedTotalConflict {
-			return fmt.Errorf("invoice %s has conflicting INVOICE_TOTAL values", inv.InvoiceNumber)
-		}
-		var sumLines int64
 		for _, li := range inv.LineItems {
-			sumLines += li.ReportedTotalMinor
-			if li.ComputedTotalMinor != li.ReportedTotalMinor {
-				return fmt.Errorf("line %d math mismatch: computed %d != reported %d", li.LineNumber, li.ComputedTotalMinor, li.ReportedTotalMinor)
-			}
-			if li.TaxRateE6 != 0 && li.TaxTotalRaw != "" {
-				expTax := frame.CalcTaxMinor(li.ReportedTotalMinor, li.TaxRateE6, frame.RoundingHalfUp)
-				if expTax != li.TaxTotalMinor {
-					return fmt.Errorf("line %d tax mismatch: computed %d != reported %d", li.LineNumber, expTax, li.TaxTotalMinor)
+			issues := utbms.ValidateLineCodesWithTimekeeper(li.Type, li.TaskCode, li.ActivityCode, li.ExpenseCode, li.TimekeeperID, li.TimekeeperClass, strictUTBMS)
+			for _, iss := range issues {
+				if iss.Severity != "warning" {
+					return fmt.Errorf("line %d UTBMS error %s: %s", li.LineNumber, iss.Code, iss.Message)
 				}
-			}
-			issues := utbms.ValidateLineCodes(li.Type, li.TaskCode, li.ActivityCode, li.ExpenseCode, li.TimekeeperClass, strictUTBMS)
-			if len(issues) > 0 {
-				return fmt.Errorf("line %d UTBMS error %s: %s", li.LineNumber, issues[0].Code, issues[0].Message)
-			}
-		}
-		if inv.ReportedTotalRaw != "" {
-			expTotal := sumLines + inv.ComputedTaxMinor
-			if expTotal != inv.ReportedTotalMinor && sumLines+inv.ReportedTaxTotalMinor != inv.ReportedTotalMinor {
-				return fmt.Errorf("invoice %s total mismatch: sum(lines)+tax=%d != reported=%d", inv.InvoiceNumber, expTotal, inv.ReportedTotalMinor)
 			}
 		}
 	}
@@ -754,6 +795,16 @@ func parseUnitsHeader(hdr http.Header) int64 {
 	return u
 }
 
+func extractJSONDialect(m map[string]any) string {
+	if d, ok := m["source_dialect"].(string); ok && d != "" {
+		return d
+	}
+	if d, ok := m["dialect"].(string); ok && d != "" {
+		return d
+	}
+	return ""
+}
+
 func verifyJSONDialect(body []byte, want frame.Dialect) error {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
@@ -761,7 +812,7 @@ func verifyJSONDialect(body []byte, want frame.Dialect) error {
 	if err := dec.Decode(&m); err != nil {
 		return fmt.Errorf("invalid JSON response: %w", err)
 	}
-	if d, ok := m["dialect"].(string); ok && d != "" && frame.Dialect(d) != want {
+	if d := extractJSONDialect(m); d != "" && frame.Dialect(d) != want {
 		return fmt.Errorf("dialect = %q, want %q", d, want)
 	}
 	return nil
@@ -781,7 +832,7 @@ func verifyJSONValidAndDialect(body []byte, want frame.Dialect) error {
 		return fmt.Errorf("expected ok=true, got false: %s", strings.TrimSpace(string(body)))
 	}
 	if want != "" {
-		if d, ok := m["dialect"].(string); ok && d != "" && frame.Dialect(d) != want {
+		if d := extractJSONDialect(m); d != "" && frame.Dialect(d) != want {
 			return fmt.Errorf("dialect = %q, want %q", d, want)
 		}
 	}

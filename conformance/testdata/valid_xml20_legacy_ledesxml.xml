@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ledesxml>
+  <firm>
+    <lf_id>LF-LEG</lf_id>
+    <client>
+      <cl_id>CL-LEG</cl_id>
+      <matter>
+        <lf_matter_id>M-LEG</lf_matter_id>
+        <invoice>
+          <invoice_info>
+            <inv_id>INV-LEG-1</inv_id>
+            <inv_date>2026-11-30</inv_date>
+            <inv_start_date>2026-11-01</inv_start_date>
+            <inv_end_date>2026-11-30</inv_end_date>
+            <inv_currency>USD</inv_currency>
+            <inv_net_total>300.00</inv_net_total>
+            <inv_tax_total>30.00</inv_tax_total>
+            <inv_total_net_due>330.00</inv_total_net_due>
+          </invoice_info>
+          <tax>
+            <tx_amt>30.00</tx_amt>
+          </tax>
+          <fee type="F">
+            <line_item_number>1</line_item_number>
+            <charge_date>2026-11-15</charge_date>
+            <tk_id>TK-9</tk_id>
+            <tk_level>AS</tk_level>
+            <task_code>C200</task_code>
+            <activity_code>A102</activity_code>
+            <charge_desc>Research regulatory guidance for client compliance memo (1.0).</charge_desc>
+            <units>1.0000</units>
+            <rate>300.0000</rate>
+            <total_amount>300.00</total_amount>
+          </fee>
+        </invoice>
+      </matter>
+    </client>
+  </firm>
+</ledesxml>

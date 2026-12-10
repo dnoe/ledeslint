@@ -15,6 +15,8 @@ const (
 	expectMojibakeRepair offlineExpectation = "mojibake_repair"
 	expectPipeRepair     offlineExpectation = "pipe_repair"
 	expectXMLDTDBlocked  offlineExpectation = "xml_dtd_blocked"
+	expectParseError     offlineExpectation = "parse_error"
+	expectDiagCodes      offlineExpectation = "diag_codes"
 )
 
 type offlineCase struct {
@@ -22,6 +24,10 @@ type offlineCase struct {
 	Fixture         string
 	ExpectedDialect frame.Dialect
 	Expectation     offlineExpectation
+	AllowWarnings   bool
+	WantDiagCode    string
+	WantErr         error
+	WantDiagCodes   []string
 }
 
 type publicHTTPCase struct {
@@ -91,9 +97,217 @@ var offlineCases = []offlineCase{
 		Expectation:     expectValid,
 	},
 	{
+		Name:            "offline/valid_98bi_v2_pln_tax_currency",
+		Fixture:         "testdata/valid_98bi_v2_pln_tax_currency.txt",
+		ExpectedDialect: frame.Dialect98BIV2,
+		Expectation:     expectValid,
+	},
+	{
+		Name:            "offline/valid_98bi_v1_50col",
+		Fixture:         "testdata/valid_98bi_v1_50col.txt",
+		ExpectedDialect: frame.Dialect98BI,
+		Expectation:     expectValid,
+		AllowWarnings:   true,
+		WantDiagCode:    "WARN_HEADER_COL_COUNT",
+	},
+	{
+		Name:            "offline/valid_98bi_v1_51col",
+		Fixture:         "testdata/valid_98bi_v1_51col.txt",
+		ExpectedDialect: frame.Dialect98BI,
+		Expectation:     expectValid,
+	},
+	{
+		Name:            "offline/valid_98bi_v2_51col_no_tax_cur",
+		Fixture:         "testdata/valid_98bi_v2_51col_no_tax_cur.txt",
+		ExpectedDialect: frame.Dialect98BIV2,
+		Expectation:     expectValid,
+		AllowWarnings:   true,
+		WantDiagCode:    "WARN_HEADER_COL_COUNT",
+	},
+	{
+		Name:            "offline/valid_98bi_v2_legacy_matter_tax_id",
+		Fixture:         "testdata/valid_98bi_v2_legacy_matter_tax_id.txt",
+		ExpectedDialect: frame.Dialect98BIV2,
+		Expectation:     expectValid,
+		AllowWarnings:   true,
+		WantDiagCode:    "WARN_DEPRECATED_COLUMN",
+	},
+	{
+		Name:            "offline/valid_98bi_v2_jpy_zero_scale",
+		Fixture:         "testdata/valid_98bi_v2_jpy_zero_scale.txt",
+		ExpectedDialect: frame.Dialect98BIV2,
+		Expectation:     expectValid,
+	},
+	{
+		Name:            "offline/valid_98bi_v2_kwd_three_scale",
+		Fixture:         "testdata/valid_98bi_v2_kwd_three_scale.txt",
+		ExpectedDialect: frame.Dialect98BIV2,
+		Expectation:     expectValid,
+	},
+	{
+		Name:          "offline/invalid_98bi_v2_bad_net_total",
+		Fixture:       "testdata/invalid_98bi_v2_bad_net_total.txt",
+		Expectation:   expectDiagCodes,
+		WantDiagCodes: []string{"ERR_HEADER_SUM_MISMATCH"},
+	},
+	{
+		Name:          "offline/invalid_98bi_v2_bad_line_tax_math",
+		Fixture:       "testdata/invalid_98bi_v2_bad_line_tax_math.txt",
+		Expectation:   expectDiagCodes,
+		WantDiagCodes: []string{"ERR_LINE_TAX_MISMATCH"},
+	},
+	{
+		Name:          "offline/invalid_98bi_v2_tax_exclusive_line_total",
+		Fixture:       "testdata/invalid_98bi_v2_tax_exclusive_line_total.txt",
+		Expectation:   expectDiagCodes,
+		WantDiagCodes: []string{"ERR_LINE_MATH_MISMATCH"},
+	},
+	{
+		Name:          "offline/invalid_98bi_v2_header_total_mismatch",
+		Fixture:       "testdata/invalid_98bi_v2_header_total_mismatch.txt",
+		Expectation:   expectDiagCodes,
+		WantDiagCodes: []string{"ERR_HEADER_SUM_MISMATCH"},
+	},
+	{
 		Name:            "offline/valid_xml21",
 		Fixture:         "testdata/valid_xml21.xml",
 		ExpectedDialect: frame.DialectXML21,
+		Expectation:     expectValid,
+	},
+	{
+		Name:            "offline/valid_xml20_official",
+		Fixture:         "testdata/valid_xml20_official.xml",
+		ExpectedDialect: frame.DialectXML20,
+		Expectation:     expectValid,
+	},
+	{
+		Name:            "offline/valid_xml21_tiered_gst_qst",
+		Fixture:         "testdata/valid_xml21_tiered_gst_qst.xml",
+		ExpectedDialect: frame.DialectXML21,
+		Expectation:     expectValid,
+	},
+	{
+		Name:            "offline/valid_xml21_jpy_currency_order",
+		Fixture:         "testdata/valid_xml21_jpy_currency_order.xml",
+		ExpectedDialect: frame.DialectXML21,
+		Expectation:     expectValid,
+	},
+	{
+		Name:            "offline/valid_xml21_inv_adj_and_addresses",
+		Fixture:         "testdata/valid_xml21_inv_adj_and_addresses.xml",
+		ExpectedDialect: frame.DialectXML21,
+		Expectation:     expectValid,
+	},
+	{
+		Name:            "offline/valid_xml21_sibling_firms_no_leak",
+		Fixture:         "testdata/valid_xml21_sibling_firms_no_leak.xml",
+		ExpectedDialect: frame.DialectXML21,
+		Expectation:     expectValid,
+	},
+	{
+		Name:            "offline/valid_xml20_legacy_ledesxml",
+		Fixture:         "testdata/valid_xml20_legacy_ledesxml.xml",
+		ExpectedDialect: frame.DialectXML20,
+		Expectation:     expectValid,
+	},
+	{
+		Name:        "offline/invalid_html_with_ledes_title",
+		Fixture:     "testdata/invalid_html_with_ledes_title.html",
+		Expectation: expectParseError,
+		WantErr:     frame.ErrUnknownDialect,
+	},
+	{
+		Name:        "offline/invalid_xml_unknown_root",
+		Fixture:     "testdata/invalid_xml_unknown_root.xml",
+		Expectation: expectParseError,
+		WantErr:     frame.ErrUnknownDialect,
+	},
+	{
+		Name:        "offline/attack_xml_dtd_bomb",
+		Fixture:     "testdata/attack_xml_dtd_bomb.xml",
+		Expectation: expectXMLDTDBlocked,
+	},
+	{
+		Name:        "offline/attack_xml_entity_bomb",
+		Fixture:     "testdata/attack_xml_entity_bomb.xml",
+		Expectation: expectXMLDTDBlocked,
+	},
+	{
+		Name:        "offline/attack_xml_depth_bomb",
+		Fixture:     "testdata/attack_xml_depth_bomb.xml",
+		Expectation: expectParseError,
+		WantErr:     frame.ErrXMLDepthExceeded,
+	},
+	{
+		Name:        "offline/attack_xml_attr_count_bomb",
+		Fixture:     "testdata/attack_xml_attr_count_bomb.xml",
+		Expectation: expectParseError,
+		WantErr:     frame.ErrPayloadTooLarge,
+	},
+	{
+		Name:        "offline/attack_xml_attr_bytes_bomb",
+		Fixture:     "testdata/attack_xml_attr_bytes_bomb.xml",
+		Expectation: expectParseError,
+		WantErr:     frame.ErrPayloadTooLarge,
+	},
+	{
+		Name:        "offline/attack_xml_utf16_le_bom",
+		Fixture:     "testdata/attack_xml_utf16_le_bom.bin",
+		Expectation: expectParseError,
+		WantErr:     frame.ErrUnknownDialect,
+	},
+	{
+		Name:        "offline/attack_xml_utf16_be_bom",
+		Fixture:     "testdata/attack_xml_utf16_be_bom.bin",
+		Expectation: expectParseError,
+		WantErr:     frame.ErrUnknownDialect,
+	},
+	{
+		Name:        "offline/attack_xml_nul_byte",
+		Fixture:     "testdata/attack_xml_nul_byte.bin",
+		Expectation: expectParseError,
+		WantErr:     frame.ErrUnknownDialect,
+	},
+	{
+		Name:            "offline/valid_1998b_multi_matter",
+		Fixture:         "testdata/valid_1998b_multi_matter.txt",
+		ExpectedDialect: frame.Dialect1998B,
+		Expectation:     expectValid,
+	},
+	{
+		Name:            "offline/valid_1998b_if_ie_adjustments",
+		Fixture:         "testdata/valid_1998b_if_ie_adjustments.txt",
+		ExpectedDialect: frame.Dialect1998B,
+		Expectation:     expectValid,
+	},
+	{
+		Name:            "offline/valid_1998b_negative_credit_note",
+		Fixture:         "testdata/valid_1998b_negative_credit_note.txt",
+		ExpectedDialect: frame.Dialect1998B,
+		Expectation:     expectValid,
+	},
+	{
+		Name:            "offline/valid_1998b_utbms_patent_trademark_loc2014",
+		Fixture:         "testdata/valid_1998b_utbms_patent_trademark_loc2014.txt",
+		ExpectedDialect: frame.Dialect1998B,
+		Expectation:     expectValid,
+	},
+	{
+		Name:            "offline/valid_1998b_if_ie_codes",
+		Fixture:         "testdata/valid_1998b_if_ie_codes.txt",
+		ExpectedDialect: frame.Dialect1998B,
+		Expectation:     expectValid,
+	},
+	{
+		Name:            "offline/valid_1998b_redact_utf8_abbrev",
+		Fixture:         "testdata/valid_1998b_redact_utf8_abbrev.txt",
+		ExpectedDialect: frame.DialectXML21,
+		Expectation:     expectValid,
+	},
+	{
+		Name:            "offline/valid_1998b_multi_invoice_batch",
+		Fixture:         "testdata/valid_1998b_multi_invoice_batch.txt",
+		ExpectedDialect: frame.Dialect1998B,
 		Expectation:     expectValid,
 	},
 	{
@@ -121,9 +335,76 @@ var offlineCases = []offlineCase{
 		Expectation:     expectPipeRepair,
 	},
 	{
-		Name:        "offline/attack_xml_dtd_bomb",
-		Fixture:     "testdata/attack_xml_dtd_bomb.xml",
-		Expectation: expectXMLDTDBlocked,
+		Name:          "offline/invalid_1998b_misspelled_header_task_code",
+		Fixture:       "testdata/invalid_1998b_misspelled_header_task_code.txt",
+		Expectation:   expectDiagCodes,
+		WantDiagCodes: []string{"ERR_MALFORMED_HEADER"},
+	},
+	{
+		Name:          "offline/invalid_1998b_blank_required_fields",
+		Fixture:       "testdata/invalid_1998b_blank_required_fields.txt",
+		Expectation:   expectDiagCodes,
+		WantDiagCodes: []string{"ERR_MISSING_REQUIRED_FIELD"},
+	},
+	{
+		Name:          "offline/invalid_1998b_blank_decimals",
+		Fixture:       "testdata/invalid_1998b_blank_decimals.txt",
+		Expectation:   expectDiagCodes,
+		WantDiagCodes: []string{"ERR_MISSING_REQUIRED_FIELD"},
+	},
+	{
+		Name:          "offline/invalid_1998b_bad_dates",
+		Fixture:       "testdata/invalid_1998b_bad_dates.txt",
+		Expectation:   expectDiagCodes,
+		WantDiagCodes: []string{"ERR_INVALID_DATE"},
+	},
+	{
+		Name:          "offline/invalid_1998b_inverted_billing_period",
+		Fixture:       "testdata/invalid_1998b_inverted_billing_period.txt",
+		Expectation:   expectDiagCodes,
+		WantDiagCodes: []string{"ERR_DATE_OUT_OF_PERIOD"},
+	},
+	{
+		Name:          "offline/invalid_1998b_date_outside_period",
+		Fixture:       "testdata/invalid_1998b_date_outside_period.txt",
+		Expectation:   expectDiagCodes,
+		WantDiagCodes: []string{"ERR_DATE_OUT_OF_PERIOD"},
+	},
+	{
+		Name:          "offline/invalid_1998b_bad_and_dup_line_numbers",
+		Fixture:       "testdata/invalid_1998b_bad_and_dup_line_numbers.txt",
+		Expectation:   expectDiagCodes,
+		WantDiagCodes: []string{"ERR_INVALID_LINE_NUMBER", "ERR_DUPLICATE_LINE_NUMBER"},
+	},
+	{
+		Name:          "offline/invalid_1998b_bigint_overflow",
+		Fixture:       "testdata/invalid_1998b_bigint_overflow.txt",
+		Expectation:   expectDiagCodes,
+		WantDiagCodes: []string{"ERR_DECIMAL_OVERFLOW"},
+	},
+	{
+		Name:          "offline/invalid_1998b_missing_terminator",
+		Fixture:       "testdata/invalid_1998b_missing_terminator.txt",
+		Expectation:   expectDiagCodes,
+		WantDiagCodes: []string{"ERR_MISSING_ROW_TERMINATOR"},
+	},
+	{
+		Name:          "offline/invalid_1998b_too_few_columns",
+		Fixture:       "testdata/invalid_1998b_too_few_columns.txt",
+		Expectation:   expectDiagCodes,
+		WantDiagCodes: []string{"ERR_ROW_TOO_FEW_COLUMNS"},
+	},
+	{
+		Name:        "offline/attack_pipe_split_amplification",
+		Fixture:     "testdata/attack_pipe_split_amplification.txt",
+		Expectation: expectParseError,
+		WantErr:     frame.ErrPayloadTooLarge,
+	},
+	{
+		Name:          "offline/invalid_1998b_if_ie_cross_contamination",
+		Fixture:       "testdata/invalid_1998b_if_ie_cross_contamination.txt",
+		Expectation:   expectDiagCodes,
+		WantDiagCodes: []string{"ERR_UTBMS_TYPE_MISMATCH", "WARN_EXPENSE_TIMEKEEPER"},
 	},
 }
 

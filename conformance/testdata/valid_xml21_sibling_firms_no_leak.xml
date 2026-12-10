@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ledesxmlebilling2.1 xmlns="http://www.ledes.org/ledes21.xsd" version="2.1">
+  <firm>
+    <lf_id>LF-A</lf_id>
+    <lf_name>Alpha LLP</lf_name>
+    <address_1>1 Alpha Ave</address_1>
+    <city>Boston</city>
+    <client>
+      <cl_id>CL-A</cl_id>
+      <matter>
+        <lf_matter_id>M-A</lf_matter_id>
+        <invoice>
+          <invoice_info>
+            <inv_id>INV-A</inv_id>
+            <inv_date>2026-11-30</inv_date>
+            <inv_start_date>2026-11-01</inv_start_date>
+            <inv_end_date>2026-11-30</inv_end_date>
+            <inv_currency>USD</inv_currency>
+            <inv_net_total>500.00</inv_net_total>
+            <inv_tax_total>0.00</inv_tax_total>
+            <inv_total_net_due>500.00</inv_total_net_due>
+          </invoice_info>
+          <fee type="F">
+            <line_item_number>1</line_item_number>
+            <charge_date>2026-11-10</charge_date>
+            <tk_id>TK-1</tk_id>
+            <tk_level>PT</tk_level>
+            <task_code>L110</task_code>
+            <activity_code>A102</activity_code>
+            <charge_desc>Conduct initial factual investigation and document review (1.0).</charge_desc>
+            <units>1.0000</units>
+            <rate>500.0000</rate>
+            <total_amount>500.00</total_amount>
+          </fee>
+        </invoice>
+      </matter>
+    </client>
+  </firm>
+  <firm>
+    <lf_id>LF-B</lf_id>
+    <lf_name>Beta LLP</lf_name>
+    <client>
+      <cl_id>CL-B</cl_id>
+      <matter>
+        <lf_matter_id>M-B</lf_matter_id>
+        <invoice>
+          <invoice_info>
+            <inv_id>INV-B</inv_id>
+            <inv_date>2026-11-30</inv_date>
+            <inv_start_date>2026-11-01</inv_start_date>
+            <inv_end_date>2026-11-30</inv_end_date>
+            <inv_currency>USD</inv_currency>
+            <inv_net_total>400.00</inv_net_total>
+            <inv_tax_total>0.00</inv_tax_total>
+            <inv_total_net_due>400.00</inv_total_net_due>
+          </invoice_info>
+          <fee type="F">
+            <line_item_number>1</line_item_number>
+            <charge_date>2026-11-12</charge_date>
+            <tk_id>TK-2</tk_id>
+            <tk_level>AS</tk_level>
+            <task_code>L120</task_code>
+            <activity_code>A104</activity_code>
+            <charge_desc>Analyze statutory compliance issues and draft summary (1.0).</charge_desc>
+            <units>1.0000</units>
+            <rate>400.0000</rate>
+            <total_amount>400.00</total_amount>
+          </fee>
+        </invoice>
+      </matter>
+    </client>
+  </firm>
+</ledesxmlebilling2.1>

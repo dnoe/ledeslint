@@ -57,8 +57,8 @@ func TestEmbeddedFixturesIntegrity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WalkDir: %v", err)
 	}
-	if count < 8 {
-		t.Fatalf("expected at least 8 embedded fixtures, got %d", count)
+	if count < 50 {
+		t.Fatalf("expected at least 50 embedded fixtures, got %d", count)
 	}
 }
 
@@ -247,13 +247,15 @@ func handleParseLike(w http.ResponseWriter, r *http.Request, checkMathAndUTBMS b
 	}
 	diags := append([]frame.Diagnostic(nil), doc.Diagnostics...)
 	if checkMathAndUTBMS {
+		diags = append(diags, frame.ValidateMath(doc, frame.RoundingHalfUp)...)
 		for _, inv := range doc.Invoices {
 			for _, li := range inv.LineItems {
-				if li.ComputedTotalMinor != li.ReportedTotalMinor {
-					diags = append(diags, frame.Diagnostic{Severity: "error", Code: "ERR_LINE_MATH_MISMATCH", Message: "math mismatch"})
-				}
-				for _, iss := range utbms.ValidateLineCodes(li.Type, li.TaskCode, li.ActivityCode, li.ExpenseCode, li.TimekeeperClass, true) {
-					diags = append(diags, frame.Diagnostic{Severity: "error", Code: iss.Code, Message: iss.Message})
+				for _, iss := range utbms.ValidateLineCodesWithTimekeeper(li.Type, li.TaskCode, li.ActivityCode, li.ExpenseCode, li.TimekeeperID, li.TimekeeperClass, true) {
+					sev := iss.Severity
+					if sev == "" {
+						sev = "error"
+					}
+					diags = append(diags, frame.Diagnostic{Severity: sev, Code: iss.Code, Message: iss.Message})
 				}
 			}
 		}
@@ -273,6 +275,18 @@ func handleParseLike(w http.ResponseWriter, r *http.Request, checkMathAndUTBMS b
 		"dialect":     doc.Dialect,
 		"diagnostics": diags,
 	})
+}
+
+func TestVerifyJSONDialectSourceDialect(t *testing.T) {
+	if err := verifyJSONDialect([]byte(`{"source_dialect":"ledes_1998b"}`), frame.Dialect98BIV2); err == nil {
+		t.Fatalf("expected verifyJSONDialect to reject mismatched source_dialect")
+	}
+	if err := verifyJSONValidAndDialect([]byte(`{"valid":true,"source_dialect":"ledes_98bi_v2"}`), frame.DialectXML21); err == nil {
+		t.Fatalf("expected verifyJSONValidAndDialect to reject mismatched source_dialect")
+	}
+	if err := verifyJSONValidAndDialect([]byte(`{"valid":true,"source_dialect":"ledes_xml_21"}`), frame.DialectXML21); err != nil {
+		t.Fatalf("verifyJSONValidAndDialect unexpected error: %v", err)
+	}
 }
 
 func TestLiveConformance(t *testing.T) {

@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ledesxmlebilling2.0 xmlns="http://www.ledes.org/ledes20.xsd" version="2.0">
+  <firm>
+    <lf_id>94-3182910</lf_id>
+    <lf_name>Vance Sterling LLP</lf_name>
+    <client>
+      <cl_id>ACME-US</cl_id>
+      <cl_name>Acme Corp</cl_name>
+      <matter>
+        <lf_matter_id>M-2026-20</lf_matter_id>
+        <invoice>
+          <invoice_info>
+            <inv_id>INV-XML20-1</inv_id>
+            <inv_date>2026-11-30</inv_date>
+            <inv_start_date>2026-11-01</inv_start_date>
+            <inv_end_date>2026-11-30</inv_end_date>
+            <inv_currency>USD</inv_currency>
+            <inv_net_total>500.00</inv_net_total>
+            <inv_tax_total>0.00</inv_tax_total>
+            <inv_total_net_due>500.00</inv_total_net_due>
+          </invoice_info>
+          <fee type="F">
+            <line_item_number>1</line_item_number>
+            <charge_date>2026-11-10</charge_date>
+            <tk_id>TK-104</tk_id>
+            <tk_name>J. Vance</tk_name>
+            <tk_level>PT</tk_level>
+            <task_code>L310</task_code>
+            <activity_code>A103</activity_code>
+            <charge_desc>Draft initial discovery requests and witness list (1.0).</charge_desc>
+            <units>1.0000</units>
+            <rate>500.0000</rate>
+            <total_amount>500.00</total_amount>
+          </fee>
+        </invoice>
+      </matter>
+    </client>
+  </firm>
+</ledesxmlebilling2.0>

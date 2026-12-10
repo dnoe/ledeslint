@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ledesxmlebilling2.1 xmlns="http://www.ledes.org/ledes21.xsd" version="2.1">
+  <firm>
+    <lf_id>94-3182910</lf_id>
+    <lf_name>Vance Sterling LLP</lf_name>
+    <lf_tax_id>DE298765432</lf_tax_id>
+    <address_1>100 Legal Way</address_1>
+    <address_2>Suite 400</address_2>
+    <city>New York</city>
+    <state>NY</state>
+    <zip>10001</zip>
+    <country>US</country>
+    <client>
+      <cl_id>ACME-US</cl_id>
+      <cl_name>Acme Corp</cl_name>
+      <address_1>500 Client Blvd</address_1>
+      <city>Chicago</city>
+      <state>IL</state>
+      <zip>60601</zip>
+      <country>US</country>
+      <matter>
+        <lf_matter_id>M-2026-ADJ</lf_matter_id>
+        <invoice>
+          <invoice_info>
+            <inv_id>INV-ADJ-1</inv_id>
+            <inv_date>2026-11-30</inv_date>
+            <inv_start_date>2026-11-01</inv_start_date>
+            <inv_end_date>2026-11-30</inv_end_date>
+            <inv_currency>USD</inv_currency>
+            <account_type>O</account_type>
+            <inv_net_total>900.00</inv_net_total>
+            <inv_tax_total>0.00</inv_tax_total>
+            <inv_total_net_due>900.00</inv_total_net_due>
+            <extend_header vendor="legaltracker" app="ebill" sequence="7" name="phase">trial</extend_header>
+          </invoice_info>
+          <fee type="F">
+            <line_item_number>1</line_item_number>
+            <charge_date>2026-11-10</charge_date>
+            <tk_id>TK-104</tk_id>
+            <tk_fname>Jane</tk_fname>
+            <tk_lname>Vance</tk_lname>
+            <tk_level>PT</tk_level>
+            <task_code>L310</task_code>
+            <activity_code>A103</activity_code>
+            <charge_desc>Draft comprehensive motion to compel discovery production (2.0).</charge_desc>
+            <units>2.0000</units>
+            <rate>500.0000</rate>
+            <total_amount>1000.00</total_amount>
+          </fee>
+          <inv_adj type="IF">
+            <line_item_number>2</line_item_number>
+            <charge_date>2026-11-30</charge_date>
+            <task_code>L310</task_code>
+            <activity_code>A103</activity_code>
+            <charge_desc>Agreed 10 percent volume fee discount on discovery phase.</charge_desc>
+            <units>1.0000</units>
+            <rate>0.0000</rate>
+            <adjustment_amount>-100.00</adjustment_amount>
+            <total_amount>-100.00</total_amount>
+          </inv_adj>
+        </invoice>
+      </matter>
+    </client>
+  </firm>
+</ledesxmlebilling2.1>

@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/dnoe/ledeslint/pkg/frame"
 )
@@ -147,18 +148,36 @@ func RedactNarrative(salt, desc string) string {
 			clauseStart = false
 		} else {
 			rep = neutralWords[idx%len(neutralWords)]
-			if len(core) > 0 && unicode.IsUpper(rune(core[0])) && !strings.HasPrefix(rep, "(") {
+			if firstRune, _ := utf8.DecodeRuneInString(core); firstRune != utf8.RuneError && unicode.IsUpper(firstRune) && !strings.HasPrefix(rep, "(") {
 				rep = strings.ToUpper(rep[:1]) + rep[1:]
 			}
 		}
 		out.WriteString(rep)
 		out.WriteString(trail)
-		if strings.ContainsAny(trail, ";.") {
+		if strings.Contains(trail, ";") {
+			clauseStart = true
+		} else if strings.Contains(trail, ".") && !isAbbreviation(tok, core) {
 			clauseStart = true
 		}
 	}
 
 	return out.String()
+}
+
+func isAbbreviation(tok, core string) bool {
+	norm := strings.TrimRight(strings.ToLower(tok), ",;")
+	switch norm {
+	case "u.s.", "u.s.c.", "u.k.", "e.u.", "inc.", "corp.", "llc.", "l.l.c.",
+		"llp.", "l.l.p.", "ltd.", "co.", "v.", "vs.", "sec.", "no.", "nos.",
+		"mr.", "mrs.", "ms.", "dr.", "prof.", "hon.", "rev.", "st.", "jr.",
+		"sr.", "al.", "e.g.", "i.e.", "etc.", "approx.", "est.", "fig.",
+		"art.", "par.", "para.", "sub.", "ch.", "pt.", "vol.":
+		return true
+	}
+	if r, size := utf8.DecodeRuneInString(core); r != utf8.RuneError && size == len(core) && unicode.IsLetter(r) {
+		return true
+	}
+	return false
 }
 
 func isNeutralConnector(w string) bool {
@@ -180,6 +199,7 @@ func RedactDocument(doc *frame.Document, opts Options) *frame.Document {
 	cp.Invoices = make([]frame.Invoice, len(doc.Invoices))
 	for i, inv := range doc.Invoices {
 		rInv := inv
+		rInv.InvoiceNumber = maskID(opts.Salt, "invoice_number", "INV", inv.InvoiceNumber)
 		rInv.ClientID = maskID(opts.Salt, "client_id", "CL", inv.ClientID)
 		rInv.ClientName = maskText(opts.Salt, "client_name", "Client Entity", inv.ClientName)
 		rInv.ClientTaxID = maskID(opts.Salt, "tax_id", "TAX", inv.ClientTaxID)
@@ -191,6 +211,9 @@ func RedactDocument(doc *frame.Document, opts Options) *frame.Document {
 		}
 		if rInv.ClientCity != "" {
 			rInv.ClientCity = "Metropolis"
+		}
+		if rInv.ClientPostcode != "" {
+			rInv.ClientPostcode = maskID(opts.Salt, "cl_postcode", "ZIP", inv.ClientPostcode)
 		}
 		rInv.LawFirmID = maskID(opts.Salt, "firm_id", "LF", inv.LawFirmID)
 		rInv.LawFirmName = maskText(opts.Salt, "firm_name", "Law Firm", inv.LawFirmName)
@@ -204,16 +227,35 @@ func RedactDocument(doc *frame.Document, opts Options) *frame.Document {
 		if rInv.LawFirmCity != "" {
 			rInv.LawFirmCity = "Metropolis"
 		}
+		if rInv.LawFirmPostcode != "" {
+			rInv.LawFirmPostcode = maskID(opts.Salt, "lf_postcode", "ZIP", inv.LawFirmPostcode)
+		}
 		rInv.LawFirmMatterID = maskID(opts.Salt, "lf_matter_id", "LFM", inv.LawFirmMatterID)
 		rInv.ClientMatterID = maskID(opts.Salt, "cl_matter_id", "CLM", inv.ClientMatterID)
 		rInv.MatterName = maskText(opts.Salt, "matter_name", "Matter", inv.MatterName)
 		rInv.MatterTaxID = maskID(opts.Salt, "matter_tax", "MTAX", inv.MatterTaxID)
 		rInv.PONumber = maskID(opts.Salt, "po_number", "PO", inv.PONumber)
 		rInv.Description = RedactNarrative(opts.Salt, inv.Description)
+		if len(inv.RegulatoryStatements) > 0 {
+			rInv.RegulatoryStatements = make([]string, len(inv.RegulatoryStatements))
+			for idx, rs := range inv.RegulatoryStatements {
+				rInv.RegulatoryStatements[idx] = RedactNarrative(opts.Salt, rs)
+			}
+		}
+		if len(inv.ExtendHeaders) > 0 {
+			rInv.ExtendHeaders = make([]frame.ExtendHeader, len(inv.ExtendHeaders))
+			for idx, eh := range inv.ExtendHeaders {
+				rEh := eh
+				rEh.Value = maskID(opts.Salt, "ext_val", "VAL", eh.Value)
+				rInv.ExtendHeaders[idx] = rEh
+			}
+		}
 
 		rInv.LineItems = make([]frame.LineItem, len(inv.LineItems))
 		for j, li := range inv.LineItems {
 			rLi := li
+			rLi.LawFirmMatterID = maskID(opts.Salt, "lf_matter_id", "LFM", li.LawFirmMatterID)
+			rLi.ClientMatterID = maskID(opts.Salt, "cl_matter_id", "CLM", li.ClientMatterID)
 			rLi.TimekeeperID = maskID(opts.Salt, "tk_id", "TK", li.TimekeeperID)
 			if li.TimekeeperName != "" {
 				rLi.TimekeeperName = maskText(opts.Salt, "tk_name", "Timekeeper", li.TimekeeperName)

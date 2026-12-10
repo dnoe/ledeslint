@@ -336,3 +336,118 @@ func TestInvalidDecimalsEmitDiagnosticsAndHeaderRedacted(t *testing.T) {
 		t.Fatalf("ErrMalformedHeader leaked raw line-1 text: %v", herr)
 	}
 }
+
+func Test98BIV2TaxInclusiveMathAndCol52(t *testing.T) {
+	hdr := strings.Join(Headers98BIV2, "|") + "[]"
+	if Headers98BIV2[51] != "INVOICE_TAX_CURRENCY" {
+		t.Fatalf("Headers98BIV2[51] = %q, want INVOICE_TAX_CURRENCY", Headers98BIV2[51])
+	}
+	raw := "LEDES98BI V2[]\n" + hdr + "\n" +
+		"20261130|INV-PLN-1|CL-1|M-1|720.00|20261101|20261130|EU Services|1|F|2.0000|0.00|720.00|20261115|L310||A103|TK-1|Draft discovery memorandum and review exhibits.|LF-1|300.0000|J. Vance|PT|CLM-1|PO-1|TX-1|Matter|120.00|600.00|EUR|Vance|Jane|O|Firm|A1||City|ST|00-001|PL|Client|A1||City|ST|1040|BE|0.200000|120.00|VAT|120.00|PLN[]\n"
+
+	doc, err := Parse([]byte(raw), ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse 98BI V2: %v", err)
+	}
+	if len(doc.Diagnostics) != 0 {
+		t.Fatalf("expected 0 diagnostics, got %+v", doc.Diagnostics)
+	}
+	inv := doc.Invoices[0]
+	if inv.InvoiceTaxCurrency != "PLN" || inv.ComputedNetMinor != 60000 || inv.ComputedTaxMinor != 12000 || inv.ReportedTotalMinor != 72000 {
+		t.Fatalf("unexpected 98BI V2 invoice: %+v", inv)
+	}
+	if inv.LineItems[0].ComputedTotalMinor != 72000 || !inv.LineItems[0].TaxInclusive {
+		t.Fatalf("unexpected 98BI V2 line item: %+v", inv.LineItems[0])
+	}
+	if diags := ValidateMath(doc, RoundingHalfUp); len(diags) != 0 {
+		t.Fatalf("expected 0 ValidateMath diagnostics, got %+v", diags)
+	}
+
+	// Convert 1998B/XML -> 98BI V2 adds tax into tax-inclusive LINE_ITEM_TOTAL and defaults col 52 to currency.
+	xmlDoc, err := Parse([]byte(`<?xml version="1.0"?><ledesxmlebilling2.1 xmlns="http://www.ledes.org/ledes21.xsd" version="2.1"><firm><lf_id>LF-1</lf_id><client><cl_id>CL-1</cl_id><matter><lf_matter_id>M-1</lf_matter_id><invoice><invoice_info><inv_id>INV-1</inv_id><inv_date>2026-11-30</inv_date><inv_start_date>2026-11-01</inv_start_date><inv_end_date>2026-11-30</inv_end_date><inv_currency>EUR</inv_currency><inv_net_total>1000.00</inv_net_total><inv_tax_total>200.00</inv_tax_total><inv_total_net_due>1200.00</inv_total_net_due></invoice_info><fee type="F"><line_item_number>1</line_item_number><charge_date>2026-11-15</charge_date><tk_id>TK-1</tk_id><tk_level>PT</tk_level><task_code>L310</task_code><activity_code>A103</activity_code><charge_desc>Draft motion.</charge_desc><units>2.0000</units><rate>500.0000</rate><total_amount>1000.00</total_amount><tax><tx_rate>0.200000</tx_rate><tx_amt>200.00</tx_amt><tx_type>VAT</tx_type></tax></fee></invoice></matter></client></firm></ledesxmlebilling2.1>`), ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse XML: %v", err)
+	}
+	pipeBytes, err := Format(xmlDoc, Dialect98BIV2)
+	if err != nil {
+		t.Fatalf("Format 98BI V2: %v", err)
+	}
+	reparsed, err := Parse(pipeBytes, ParseOptions{})
+	if err != nil {
+		t.Fatalf("Re-parse 98BI V2: %v", err)
+	}
+	if diags := ValidateMath(reparsed, RoundingHalfUp); len(diags) != 0 {
+		t.Fatalf("converted 98BI V2 ValidateMath failed: %+v\n%s", diags, string(pipeBytes))
+	}
+	if reparsed.Invoices[0].InvoiceTaxCurrency != "EUR" || reparsed.Invoices[0].LineItems[0].ReportedTotalMinor != 120000 {
+		t.Fatalf("converted 98BI V2 mismatch: %+v", reparsed.Invoices[0])
+	}
+}
+
+func TestXML21RootOrderMultiTaxInvAdjAndSanitize(t *testing.T) {
+	// Pipe/newline injection via XML -> 1998B must be sanitized across every column including dates.
+	xmlInj := []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<ledesxmlebilling2.1 xmlns="http://www.ledes.org/ledes21.xsd" version="2.1">
+  <firm><lf_id>LF-1</lf_id><client><cl_id>CL-1</cl_id><matter><lf_matter_id>M-1</lf_matter_id>
+    <invoice>
+      <invoice_info>
+        <inv_id>INV-INJ</inv_id>
+        <inv_date>20261130|FAKE[]
+</inv_date>
+        <inv_start_date>2026-11-01</inv_start_date>
+        <inv_end_date>2026-11-30</inv_end_date>
+        <inv_currency>USD</inv_currency>
+        <inv_total_net_due>500.00</inv_total_net_due>
+      </invoice_info>
+      <fee type="F">
+        <line_item_number>1</line_item_number>
+        <charge_date>2026-11-15</charge_date>
+        <tk_id>TK-1</tk_id>
+        <tk_level>PT</tk_level>
+        <task_code>L310</task_code>
+        <activity_code>A103</activity_code>
+        <charge_desc>Work</charge_desc>
+        <units>1.0000</units>
+        <rate>500.0000</rate>
+        <total_amount>500.00</total_amount>
+      </fee>
+    </invoice>
+  </matter></client></firm>
+</ledesxmlebilling2.1>`)
+	doc, err := Parse(xmlInj, ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse xmlInj: %v", err)
+	}
+	out, err := Format(doc, Dialect1998B)
+	if err != nil {
+		t.Fatalf("Format 1998B: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("pipe/newline injection created extra rows (%d):\n%s", len(lines), string(out))
+	}
+	if strings.Contains(lines[2], "FAKE[]") || strings.Count(lines[2], "|") != 23 {
+		t.Fatalf("unsanitized pipe/bracket in 1998B row:\n%s", lines[2])
+	}
+
+	// HTML with LEDES in title must return ErrUnknownDialect.
+	if _, err := DetectDialect([]byte(`<html><title>LEDES Guide</title></html>`)); !errors.Is(err, ErrUnknownDialect) {
+		t.Fatalf("expected ErrUnknownDialect for HTML, got %v", err)
+	}
+
+	// Overflow check on CalcLineTotalMinorChecked & CalcTaxMinorChecked
+	if _, ok := CalcLineTotalMinorChecked(999999999999999999, 999999999999999999, 0, 2, RoundingHalfUp); ok {
+		t.Fatalf("expected CalcLineTotalMinorChecked overflow")
+	}
+	if _, ok := CalcTaxMinorChecked(9000000000000000000, 2000000, RoundingHalfUp); ok {
+		t.Fatalf("expected CalcTaxMinorChecked overflow")
+	}
+	if _, ok := AddInt64Checked(9223372036854775807, 1); ok {
+		t.Fatalf("expected AddInt64Checked overflow")
+	}
+	// Long raw numeric input should be truncated in error message.
+	_, perr := ParseScaledE4("SECRET_CONFIDENTIAL_NARRATIVE_TEXT_SHOULD_NOT_LEAK")
+	if perr == nil || strings.Contains(perr.Error(), "SHOULD_NOT_LEAK") {
+		t.Fatalf("ParseScaledE4 leaked long input: %v", perr)
+	}
+}
