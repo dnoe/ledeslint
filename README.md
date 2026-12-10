@@ -77,9 +77,12 @@ ledesconform --base-url https://api.ledeshook.dev --profile all --require-auth
   - UTBMS task/activity/expense dictionary (`pkg/utbms`), fee/expense cross-contamination checks, and privilege-safe deterministic redaction (`pkg/redact`).
   - Local `ledeslint mcp` stdio JSON-RPC 2.0 server and `ledesconform --offline` golden fixture suite.
 - **Hosted SaaS API (`ledeshook.dev`, `--api` commands):**
-  - Portal-specific Outside Counsel Guidelines (OCG) enforcement profiles (`legaltracker`, `counsellink`, `tymetrix360`, `brightflag`), managed API keys, spend-cap enforcement (`X-Spend-Cap-USD`), and hosted `/v1/parse`, `/v1/generate`, `/v1/convert` webhook/pipeline endpoints.
+  - Portal-specific Outside Counsel Guidelines (OCG) enforcement profiles (`legaltracker`, `counsellink`, `tymetrix360`, `brightflag`), managed API keys, spend-cap enforcement (`X-Spend-Cap-USD`), `@in.ledeshook.dev` zero-disk SMTP-to-webhook intake, and hosted `/v1/parse`, `/v1/generate`, `/v1/convert` endpoints.
+  - **Pricing:** `$0/mo` Sandbox (50 units/mo); `$19/mo` or `$190/yr` Metered Pro (500 units/mo incl. + `$0.04 -> $0.02 -> $0.01`); `$149/mo` Platform/OEM (10,000 units/mo incl.) — all paid plans include unrestricted multi-tenant SaaS & OEM embedding (`$0/yr` royalties).
 
 ## LEDES & Portal Reference Guides (`ledeshook.dev/docs`)
+
+- [LEDESHook vs. Custom LEDES Parsers & Legacy E-Billing Portals](https://ledeshook.dev/docs/ledeshook-vs-custom-ledes-parsers-ebilling-portals)
 
 - [LEDES 1998B Format Specification (24 Columns & `[]` Framing)](https://ledeshook.dev/docs/ledes-1998b-specification)
 - [LEDES 98BI V2 International VAT/GST Guide (52 Columns)](https://ledeshook.dev/docs/ledes-98bi-v2-international-vat)
