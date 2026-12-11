@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.dnoe/ledeslint",
+  "title": "LEDESLint (Legal Billing)",
+  "description": "Zero-float LEDES 1998B/98BI/XML e-billing linter, UTBMS lookup & PII redactor MCP server.",
+  "version": "0.1.4",
+  "websiteUrl": "https://ledeshook.dev",
+  "repository": {
+    "url": "https://github.com/dnoe/ledeslint",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/dnoe/ledeslint:0.1.4",
+      "runtimeHint": "docker",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
