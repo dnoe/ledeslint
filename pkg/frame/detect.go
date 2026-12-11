@@ -46,7 +46,7 @@ func DetectDialect(raw []byte) (Dialect, error) {
 		}
 	}
 
-	lineEnd := bytes.IndexByte(trimmed, '\n')
+	lineEnd := bytes.IndexAny(trimmed, "\r\n")
 	var firstLine string
 	if lineEnd < 0 {
 		firstLine = string(trimmed)

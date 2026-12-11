@@ -4,7 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"math/big"
+	"math/bits"
+	"strconv"
 	"strings"
 )
 
@@ -35,6 +36,10 @@ func previewNumericRaw(raw string) string {
 
 // ParseDecimalScaled parses an integer or decimal string into val * 10^scale using strict int64 arithmetic.
 func ParseDecimalScaled(raw string, scale int) (int64, error) {
+	return parseDecimalScaled(raw, scale, false)
+}
+
+func parseDecimalScaled(raw string, scale int, strictPrecision bool) (int64, error) {
 	if scale < 0 || scale > 9 {
 		return 0, fmt.Errorf("invalid decimal scale %d", scale)
 	}
@@ -106,8 +111,11 @@ func ParseDecimalScaled(raw string, scale int) (int64, error) {
 		if c < '0' || c > '9' {
 			return 0, fmt.Errorf("invalid fractional digit %q in %q", c, previewNumericRaw(raw))
 		}
+		if strictPrecision && c != '0' {
+			return 0, fmt.Errorf("non-zero sub-minor digit for scale %d in %q", scale, previewNumericRaw(raw))
+		}
 	}
-	if len(fracPart) > scale && fracPart[scale] >= '5' {
+	if !strictPrecision && len(fracPart) > scale && fracPart[scale] >= '5' {
 		if acc == math.MaxInt64 {
 			return 0, fmt.Errorf("rounding overflow parsing %q", previewNumericRaw(raw))
 		}
@@ -123,7 +131,7 @@ func ParseDecimalScaled(raw string, scale int) (int64, error) {
 // FormatDecimalScaled formats a scaled int64 value with fixed fractional width.
 func FormatDecimalScaled(val int64, scale int) string {
 	if scale <= 0 {
-		return fmt.Sprintf("%d", val)
+		return strconv.FormatInt(val, 10)
 	}
 	neg := val < 0
 	var mag uint64
@@ -132,16 +140,39 @@ func FormatDecimalScaled(val int64, scale int) string {
 	} else {
 		mag = uint64(val)
 	}
+	if scale > 9 {
+		pow := uint64(1)
+		for i := 0; i < scale; i++ {
+			pow *= 10
+		}
+		whole := mag / pow
+		frac := mag % pow
+		if neg {
+			return fmt.Sprintf("-%d.%0*d", whole, scale, frac)
+		}
+		return fmt.Sprintf("%d.%0*d", whole, scale, frac)
+	}
 	pow := uint64(1)
 	for i := 0; i < scale; i++ {
 		pow *= 10
 	}
 	whole := mag / pow
 	frac := mag % pow
+
+	var stackBuf [32]byte
+	b := stackBuf[:0]
 	if neg {
-		return fmt.Sprintf("-%d.%0*d", whole, scale, frac)
+		b = append(b, '-')
 	}
-	return fmt.Sprintf("%d.%0*d", whole, scale, frac)
+	b = strconv.AppendUint(b, whole, 10)
+	b = append(b, '.')
+	start := len(b)
+	b = b[:start+scale]
+	for i := scale - 1; i >= 0; i-- {
+		b[start+i] = byte('0' + frac%10)
+		frac /= 10
+	}
+	return string(b)
 }
 
 // ParseScaledE4 parses a 1e-4 scaled value (units or unit cost).
@@ -164,9 +195,10 @@ func FormatScaledE6(val int64) string {
 	return FormatDecimalScaled(val, 6)
 }
 
-// ParseMinor parses a monetary amount into ISO 4217 minor units (scale 0, 2, or 3).
+// ParseMinor parses a monetary amount into ISO 4217 minor units (scale 0, 2, or 3),
+// rejecting non-zero fractional digits past the currency's minor precision.
 func ParseMinor(raw string, scale int) (int64, error) {
-	return ParseDecimalScaled(raw, scale)
+	return parseDecimalScaled(raw, scale, true)
 }
 
 // FormatMinor formats ISO 4217 minor units into a decimal string.
@@ -197,6 +229,41 @@ func CalcLineTotalMinor(unitsE4, rateE4, adjMinor int64, minorScale int, mode Ro
 	return v
 }
 
+func absUint64(v int64) uint64 {
+	if v < 0 {
+		return uint64(-(v + 1)) + 1
+	}
+	return uint64(v)
+}
+
+func roundDivUint128(hi, lo, denom uint64, neg bool, mode RoundingMode) (int64, bool) {
+	if hi >= denom {
+		return 0, false
+	}
+	q, rem := bits.Div64(hi, lo, denom)
+	twice := rem << 1
+	if twice > denom || (twice == denom && (mode == RoundingHalfUp || q&1 != 0)) {
+		q++
+	}
+	if q == 0 {
+		return 0, true
+	}
+	if neg {
+		const maxNegMag = uint64(math.MaxInt64) + 1
+		if q > maxNegMag {
+			return 0, false
+		}
+		if q == maxNegMag {
+			return math.MinInt64, true
+		}
+		return -int64(q), true
+	}
+	if q > math.MaxInt64 {
+		return 0, false
+	}
+	return int64(q), true
+}
+
 // CalcLineTotalMinorChecked computes deterministic line total in ISO 4217 minor units,
 // returning false if the rounded result or addition with adjMinor overflows int64.
 func CalcLineTotalMinorChecked(unitsE4, rateE4, adjMinor int64, minorScale int, mode RoundingMode) (int64, bool) {
@@ -210,40 +277,35 @@ func CalcLineTotalMinorChecked(unitsE4, rateE4, adjMinor int64, minorScale int, 
 		mode = RoundingHalfUp
 	}
 
-	const denom int64 = 100_000_000 // 10^8
-	pow := int64(1)
+	if unitsE4 == 0 || rateE4 == 0 {
+		return adjMinor, true
+	}
+
+	const denom uint64 = 100_000_000 // 10^8
+	pow := uint64(1)
 	for i := 0; i < minorScale; i++ {
 		pow *= 10
 	}
 
-	absU := unitsE4
-	if absU < 0 {
-		absU = -absU
-	}
-	absR := rateE4
-	if absR < 0 {
-		absR = -absR
-	}
+	neg := (unitsE4 < 0) != (rateE4 < 0)
+	u := absUint64(unitsE4)
+	r := absUint64(rateE4)
 
-	if minorScale <= 3 && unitsE4 != math.MinInt64 && rateE4 != math.MinInt64 && absU <= 1_000_000_000 && absR <= 1_000_000_000 {
-		if absU <= 90_000_000 && absR <= 90_000_000 && minorScale <= 2 {
-			gross := unitsE4 * rateE4 * pow
-			return AddInt64Checked(roundDivInt64(gross, denom, mode), adjMinor)
+	hi, lo := bits.Mul64(u, r)
+	if pow != 1 {
+		loHi, loLo := bits.Mul64(lo, pow)
+		hiHi, hiLo := bits.Mul64(hi, pow)
+		mid, carry := bits.Add64(hiLo, loHi, 0)
+		if hiHi+carry != 0 {
+			return 0, false
 		}
-		if minorScale == 0 && absU <= 1_000_000_000 && absR <= 1_000_000_000 {
-			gross := unitsE4 * rateE4
-			return AddInt64Checked(roundDivInt64(gross, denom, mode), adjMinor)
-		}
+		hi, lo = mid, loLo
 	}
-
-	// Big-int exact path
-	bigGross := new(big.Int).Mul(big.NewInt(unitsE4), big.NewInt(rateE4))
-	bigGross.Mul(bigGross, big.NewInt(pow))
-	rounded := roundDivBig(bigGross, big.NewInt(denom), mode)
-	if !rounded.IsInt64() {
+	rounded, ok := roundDivUint128(hi, lo, denom, neg, mode)
+	if !ok {
 		return 0, false
 	}
-	return AddInt64Checked(rounded.Int64(), adjMinor)
+	return AddInt64Checked(rounded, adjMinor)
 }
 
 // CalcTaxMinor computes round(baseMinor * taxRateE6 / 1_000_000).
@@ -258,91 +320,11 @@ func CalcTaxMinorChecked(baseMinor, taxRateE6 int64, mode RoundingMode) (int64, 
 	if mode != RoundingHalfEven {
 		mode = RoundingHalfUp
 	}
-	const denom int64 = 1_000_000
-	absB := baseMinor
-	if absB < 0 {
-		absB = -absB
+	if baseMinor == 0 || taxRateE6 == 0 {
+		return 0, true
 	}
-	absT := taxRateE6
-	if absT < 0 {
-		absT = -absT
-	}
-	if baseMinor != math.MinInt64 && taxRateE6 != math.MinInt64 && absB <= 1_000_000_000 && absT <= 1_000_000_000 {
-		return roundDivInt64(baseMinor*taxRateE6, denom, mode), true
-	}
-	bigProd := new(big.Int).Mul(big.NewInt(baseMinor), big.NewInt(taxRateE6))
-	rounded := roundDivBig(bigProd, big.NewInt(denom), mode)
-	if !rounded.IsInt64() {
-		return 0, false
-	}
-	return rounded.Int64(), true
-}
-
-func roundDivInt64(num, denom int64, mode RoundingMode) int64 {
-	q := num / denom
-	rem := num % denom
-	if rem == 0 {
-		return q
-	}
-	neg := num < 0
-	absRem := rem
-	if absRem < 0 {
-		absRem = -absRem
-	}
-	twice := absRem * 2
-	roundUp := false
-	if twice > denom {
-		roundUp = true
-	} else if twice == denom {
-		if mode == RoundingHalfUp {
-			roundUp = true
-		} else {
-			// HalfEven: round away from zero if q is odd
-			if q%2 != 0 {
-				roundUp = true
-			}
-		}
-	}
-	if roundUp {
-		if neg {
-			q--
-		} else {
-			q++
-		}
-	}
-	return q
-}
-
-func roundDivBig(num, denom *big.Int, mode RoundingMode) *big.Int {
-	q := new(big.Int)
-	rem := new(big.Int)
-	q.QuoRem(num, denom, rem)
-	if rem.Sign() == 0 {
-		return q
-	}
-	absRem := new(big.Int).Abs(rem)
-	twice := new(big.Int).Lsh(absRem, 1)
-	cmp := twice.Cmp(denom)
-	roundUp := false
-	if cmp > 0 {
-		roundUp = true
-	} else if cmp == 0 {
-		if mode == RoundingHalfUp {
-			roundUp = true
-		} else {
-			var mod2 big.Int
-			mod2.And(q, big.NewInt(1))
-			if mod2.Sign() != 0 {
-				roundUp = true
-			}
-		}
-	}
-	if roundUp {
-		if num.Sign() < 0 {
-			q.Sub(q, big.NewInt(1))
-		} else {
-			q.Add(q, big.NewInt(1))
-		}
-	}
-	return q
+	const denom uint64 = 1_000_000
+	neg := (baseMinor < 0) != (taxRateE6 < 0)
+	hi, lo := bits.Mul64(absUint64(baseMinor), absUint64(taxRateE6))
+	return roundDivUint128(hi, lo, denom, neg, mode)
 }

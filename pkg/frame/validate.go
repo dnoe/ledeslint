@@ -3,7 +3,6 @@ package frame
 import (
 	"fmt"
 	"strings"
-	"time"
 )
 
 func previewDiagStr(raw string) string {
@@ -18,34 +17,72 @@ func previewDiagStr(raw string) string {
 	return s
 }
 
+func parseASCII4(s string) (int, bool) {
+	a, b, c, d := s[0]-'0', s[1]-'0', s[2]-'0', s[3]-'0'
+	if a > 9 || b > 9 || c > 9 || d > 9 {
+		return 0, false
+	}
+	return int(a)*1000 + int(b)*100 + int(c)*10 + int(d), true
+}
+
+func parseASCII2(s string) (int, bool) {
+	a, b := s[0]-'0', s[1]-'0'
+	if a > 9 || b > 9 {
+		return 0, false
+	}
+	return int(a)*10 + int(b), true
+}
+
+func isValidYMD(y, m, d int) bool {
+	if y < 1000 || m < 1 || m > 12 || d < 1 {
+		return false
+	}
+	var dim int
+	switch m {
+	case 2:
+		if (y%4 == 0 && y%100 != 0) || y%400 == 0 {
+			dim = 29
+		} else {
+			dim = 28
+		}
+	case 4, 6, 9, 11:
+		dim = 30
+	default:
+		dim = 31
+	}
+	return d <= dim
+}
+
 func isValidCompactDate(raw string) bool {
 	s := strings.TrimSpace(raw)
 	if len(s) != 8 {
 		return false
 	}
-	_, err := time.Parse("20060102", s)
-	return err == nil
+	y, ok1 := parseASCII4(s[0:4])
+	m, ok2 := parseASCII2(s[4:6])
+	d, ok3 := parseASCII2(s[6:8])
+	return ok1 && ok2 && ok3 && isValidYMD(y, m, d)
 }
 
 func isValidFlexibleDate(raw string) bool {
 	s := strings.TrimSpace(raw)
 	if len(s) == 8 {
-		_, err := time.Parse("20060102", s)
-		return err == nil
+		y, ok1 := parseASCII4(s[0:4])
+		m, ok2 := parseASCII2(s[4:6])
+		d, ok3 := parseASCII2(s[6:8])
+		return ok1 && ok2 && ok3 && isValidYMD(y, m, d)
 	}
-	if len(s) == 10 && s[4] == '-' && s[7] == '-' {
-		_, err := time.Parse("2006-01-02", s)
-		return err == nil
-	}
-	return false
+	return isISODateStr(s)
 }
 
 func isISODateStr(s string) bool {
 	if len(s) != 10 || s[4] != '-' || s[7] != '-' {
 		return false
 	}
-	_, err := time.Parse("2006-01-02", s)
-	return err == nil
+	y, ok1 := parseASCII4(s[0:4])
+	m, ok2 := parseASCII2(s[5:7])
+	d, ok3 := parseASCII2(s[8:10])
+	return ok1 && ok2 && ok3 && isValidYMD(y, m, d)
 }
 
 // ValidateMath checks line-item math, line tax math, invoice net/tax/total sums, and
@@ -81,7 +118,10 @@ func ValidateMath(doc *Document, rounding RoundingMode) []Diagnostic {
 			})
 		}
 
-		if isISODateStr(inv.BillingStartDate) && isISODateStr(inv.BillingEndDate) && inv.BillingStartDate > inv.BillingEndDate {
+		hasStart := isISODateStr(inv.BillingStartDate)
+		hasEnd := isISODateStr(inv.BillingEndDate)
+		hasInvDate := isISODateStr(inv.InvoiceDate)
+		if hasStart && hasEnd && inv.BillingStartDate > inv.BillingEndDate {
 			diags = append(diags, Diagnostic{
 				Severity: "error",
 				Code:     "ERR_DATE_OUT_OF_PERIOD",
@@ -89,7 +129,7 @@ func ValidateMath(doc *Document, rounding RoundingMode) []Diagnostic {
 				Message:  fmt.Sprintf("invoice %s BILLING_START_DATE (%s) exceeds BILLING_END_DATE (%s)", inv.InvoiceNumber, inv.BillingStartDate, inv.BillingEndDate),
 			})
 		}
-		if isISODateStr(inv.BillingEndDate) && isISODateStr(inv.InvoiceDate) && inv.BillingEndDate > inv.InvoiceDate {
+		if hasEnd && hasInvDate && inv.BillingEndDate > inv.InvoiceDate {
 			diags = append(diags, Diagnostic{
 				Severity: "error",
 				Code:     "ERR_DATE_OUT_OF_PERIOD",
@@ -105,7 +145,13 @@ func ValidateMath(doc *Document, rounding RoundingMode) []Diagnostic {
 			if lineNo <= 0 {
 				lineNo = li.LineNumber
 			}
-			lineNet, netOK := CalcLineTotalMinorChecked(li.UnitsE4, li.RateE4, li.AdjustmentMinor, ms, rounding)
+			var lineNet int64
+			var netOK bool
+			if strings.EqualFold(li.ChargeType, "F") && li.UnitsE4 == 0 && li.RateE4 == 0 && li.BaseAmountRaw != "" {
+				lineNet, netOK = AddInt64Checked(li.BaseAmountMinor, li.AdjustmentMinor)
+			} else {
+				lineNet, netOK = CalcLineTotalMinorChecked(li.UnitsE4, li.RateE4, li.AdjustmentMinor, ms, rounding)
+			}
 			if !netOK {
 				diags = append(diags, Diagnostic{
 					Severity: "error",
@@ -209,7 +255,7 @@ func ValidateMath(doc *Document, rounding RoundingMode) []Diagnostic {
 				}
 			}
 
-			if isISODateStr(li.Date) && isISODateStr(inv.BillingStartDate) && isISODateStr(inv.BillingEndDate) {
+			if hasStart && hasEnd && isISODateStr(li.Date) {
 				if li.Date < inv.BillingStartDate || li.Date > inv.BillingEndDate {
 					diags = append(diags, Diagnostic{
 						Severity: "error",
@@ -259,7 +305,8 @@ func ValidateMath(doc *Document, rounding RoundingMode) []Diagnostic {
 			})
 		}
 
-		if inv.ReportedHeaderTaxRaw != "" && inv.ReportedHeaderTaxMinor != taxTotal {
+		sameTaxCurrency := inv.InvoiceTaxCurrency == "" || strings.EqualFold(inv.InvoiceTaxCurrency, cur)
+		if inv.ReportedHeaderTaxRaw != "" && sameTaxCurrency && inv.ReportedHeaderTaxMinor != taxTotal {
 			diags = append(diags, Diagnostic{
 				Severity: "error",
 				Code:     "ERR_HEADER_SUM_MISMATCH",

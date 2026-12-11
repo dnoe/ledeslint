@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"net/http"
@@ -149,4 +150,34 @@ func TestCLICheckProfilesRoundingAndMCPContentLength(t *testing.T) {
 func mustJSONString(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
+}
+
+func TestConvertJSONExtractionAndMCPProfileRounding(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true,"ledes":"LEDES1998B[]\nCONVERTED[]"}`))
+	}))
+	defer srv.Close()
+
+	t.Setenv("LEDESHOOK_API_KEY", "lds_test_123")
+	var out, errBuf bytes.Buffer
+	code := run([]string{"convert", "--api", "--target", "1998b", "--endpoint", srv.URL}, strings.NewReader(valid1998B), &out, &errBuf, srv.Client())
+	if code != 0 || strings.Contains(out.String(), `"ledes"`) || !strings.Contains(out.String(), "LEDES1998B[]") {
+		t.Fatalf("expected convert --api to write wire text, got code=%d out=%q err=%s", code, out.String(), errBuf.String())
+	}
+
+	// MCP ledes_check supports profile=legaltracker & rounding=half_even.
+	checkReq := `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ledes_check","arguments":{"payload":` +
+		mustJSONString(valid1998B) + `,"profile":"legaltracker","rounding":"half_even"}}}` + "\n"
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"mcp"}, strings.NewReader(checkReq), &out, &errBuf, nil)
+	if code != 0 || !strings.Contains(out.String(), "legaltracker") {
+		t.Fatalf("MCP ledes_check with profile failed: code=%d out=%q err=%s", code, out.String(), errBuf.String())
+	}
+
+	// Bounded MCP line reader rejects lines > maxMCPMessageBytes.
+	oversize := strings.Repeat("A", maxMCPMessageBytes+32) + "\n"
+	if _, _, err := readMCPMessage(bufio.NewReaderSize(strings.NewReader(oversize), 64*1024)); err == nil {
+		t.Fatalf("expected readMCPMessage to reject oversized unbounded line")
+	}
 }

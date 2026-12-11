@@ -91,11 +91,28 @@ Exit codes:
   3  API spend cap reached (429) or invalid/missing API key (401)`)
 }
 
+const maxCLIInputBytes = 20 << 20
+
 func readInput(args []string, stdin io.Reader) ([]byte, error) {
+	var r io.Reader
 	if len(args) == 0 || args[0] == "-" {
-		return io.ReadAll(io.LimitReader(stdin, 20<<20))
+		r = stdin
+	} else {
+		f, err := os.Open(args[0])
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		r = f
 	}
-	return os.ReadFile(args[0])
+	data, err := io.ReadAll(io.LimitReader(r, maxCLIInputBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxCLIInputBytes {
+		return nil, fmt.Errorf("input exceeds maximum %d bytes", maxCLIInputBytes)
+	}
+	return data, nil
 }
 
 func writeOutput(outPath string, data []byte, stdout io.Writer) error {
@@ -669,7 +686,29 @@ func cmdConvert(args []string, stdin io.Reader, stdout, stderr io.Writer, httpCl
 	var respBuf bytes.Buffer
 	code := callHostedAPI(apiEndpoint(*endpoint)+"/v1/convert?"+q.Encode(), "text/plain; charset=utf-8", raw, *spendCap, &respBuf, stderr, httpClient)
 	if code == 0 {
-		if wErr := writeOutput(*outPath, respBuf.Bytes(), stdout); wErr != nil {
+		outData := respBuf.Bytes()
+		trimmedResp := bytes.TrimSpace(outData)
+		if len(trimmedResp) > 0 && trimmedResp[0] == '{' {
+			var convResp struct {
+				LEDES     string `json:"ledes"`
+				Converted string `json:"converted"`
+			}
+			if jErr := json.Unmarshal(trimmedResp, &convResp); jErr != nil {
+				fmt.Fprintf(stderr, "invalid convert JSON response: %v\n", jErr)
+				return 1
+			}
+			wireText := convResp.LEDES
+			if wireText == "" {
+				wireText = convResp.Converted
+			}
+			if wireText != "" {
+				outData = []byte(wireText)
+				if outData[len(outData)-1] != '\n' {
+					outData = append(outData, '\n')
+				}
+			}
+		}
+		if wErr := writeOutput(*outPath, outData, stdout); wErr != nil {
 			fmt.Fprintf(stderr, "write error: %v\n", wErr)
 			return 2
 		}
@@ -738,9 +777,26 @@ type mcpError struct {
 
 const maxMCPMessageBytes = 16 << 20
 
+func readBoundedLine(r *bufio.Reader, maxBytes int) (string, error) {
+	var buf []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(buf)+len(frag) > maxBytes {
+			return "", fmt.Errorf("MCP line exceeds %d byte limit", maxBytes)
+		}
+		buf = append(buf, frag...)
+		if err == nil {
+			return string(buf), nil
+		}
+		if err != bufio.ErrBufferFull {
+			return string(buf), err
+		}
+	}
+}
+
 func readMCPMessage(r *bufio.Reader) ([]byte, bool, error) {
 	for {
-		line, err := r.ReadString('\n')
+		line, err := readBoundedLine(r, maxMCPMessageBytes)
 		if len(line) == 0 && err != nil {
 			return nil, false, err
 		}
@@ -759,7 +815,7 @@ func readMCPMessage(r *bufio.Reader) ([]byte, bool, error) {
 			}
 			// Drain remaining header lines until blank line.
 			for {
-				hLine, hErr := r.ReadString('\n')
+				hLine, hErr := readBoundedLine(r, 64*1024)
 				if strings.TrimSpace(hLine) == "" {
 					break
 				}
@@ -772,6 +828,9 @@ func readMCPMessage(r *bufio.Reader) ([]byte, bool, error) {
 				return nil, true, rErr
 			}
 			return payload, true, nil
+		}
+		if err != nil && err != io.EOF {
+			return nil, false, err
 		}
 		return []byte(trimmed), false, nil
 	}
@@ -870,6 +929,8 @@ func mcpToolsList() []map[string]any {
 				"required": []string{"payload"},
 				"properties": map[string]any{
 					"payload":      map[string]any{"type": "string", "description": "Raw LEDES invoice text or XML"},
+					"profile":      map[string]any{"type": "string", "description": "Portal profile: standard, legaltracker, counsellink, tymetrix360, brightflag"},
+					"rounding":     map[string]any{"type": "string", "description": "Rounding mode: half_up or half_even"},
 					"repair":       map[string]any{"type": "string", "description": "Optional repairs: none, mojibake, pipes, all"},
 					"strict_utbms": map[string]any{"type": "boolean", "description": "Require UTBMS task/activity/expense codes"},
 				},
@@ -926,17 +987,28 @@ func executeMCPTool(name string, rawArgs json.RawMessage, _ *http.Client) (map[s
 	case "ledes_check":
 		var a struct {
 			Payload     string `json:"payload"`
+			Profile     string `json:"profile"`
+			Rounding    string `json:"rounding"`
 			Repair      string `json:"repair"`
 			StrictUTBMS bool   `json:"strict_utbms"`
 		}
 		if err := json.Unmarshal(rawArgs, &a); err != nil || a.Payload == "" {
 			return nil, &mcpError{Code: -32602, Message: "missing payload"}
 		}
+		prof, pErr := resolveCheckProfile(a.Profile)
+		if pErr != nil {
+			return nil, &mcpError{Code: -32602, Message: pErr.Error()}
+		}
+		rm, rErr := parseRoundingFlag(a.Rounding)
+		if rErr != nil {
+			return nil, &mcpError{Code: -32602, Message: rErr.Error()}
+		}
 		repMoji, repPipes := parseRepairFlags(a.Repair)
-		doc, diags, err := checkDocument([]byte(a.Payload), frame.ParseOptions{
+		doc, diags, err := checkDocumentWithProfile([]byte(a.Payload), frame.ParseOptions{
 			RepairMojibake: repMoji,
 			RepairPipes:    repPipes,
-		}, a.StrictUTBMS)
+			Rounding:       rm,
+		}, a.StrictUTBMS, prof)
 		if err != nil {
 			b, _ := json.Marshal(map[string]any{"ok": false, "error": err.Error()})
 			return mcpTextResult(string(b), true), nil
@@ -945,6 +1017,7 @@ func executeMCPTool(name string, rawArgs json.RawMessage, _ *http.Client) (map[s
 		b, _ := json.MarshalIndent(map[string]any{
 			"ok":          !fail,
 			"dialect":     doc.Dialect,
+			"profile":     prof.ID,
 			"invoices":    len(doc.Invoices),
 			"repairs":     doc.Repairs,
 			"diagnostics": diags,

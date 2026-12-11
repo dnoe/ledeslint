@@ -14,6 +14,16 @@ func StripBOM(raw []byte) ([]byte, bool) {
 	return raw, false
 }
 
+// cp1252ToRune maps Windows-1252 high bytes (0x80..0xFF) to Unicode runes for UTF-8 XML repair.
+var cp1252ToRune = map[byte]rune{
+	0x80: '\u20AC', 0x82: '\u201A', 0x83: '\u0192', 0x84: '\u201E', 0x85: '\u2026',
+	0x86: '\u2020', 0x87: '\u2021', 0x88: '\u02C6', 0x89: '\u2030', 0x8A: '\u0160',
+	0x8B: '\u2039', 0x8C: '\u0152', 0x8E: '\u017D', 0x91: '\u2018', 0x92: '\u2019',
+	0x93: '\u201C', 0x94: '\u201D', 0x95: '\u2022', 0x96: '\u2013', 0x97: '\u2014',
+	0x98: '\u02DC', 0x99: '\u2122', 0x9A: '\u0161', 0x9B: '\u203A', 0x9C: '\u0153',
+	0x9E: '\u017E', 0x9F: '\u0178',
+}
+
 // cp1252ToASCII maps Windows-1252 high bytes (0x80..0xFF) to lossless ASCII equivalents.
 var cp1252ToASCII = map[byte]string{
 	0x80: "EUR",
@@ -86,10 +96,22 @@ var utf8RuneToASCII = map[rune]string{
 	'\u2122': "(TM)",
 }
 
+func isCleanASCII(raw []byte) bool {
+	for _, b := range raw {
+		if b >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
 // ScanAndRepairEncoding inspects raw bytes for Windows-1252 high bytes (0x91-0x97 etc.)
 // and non-ASCII characters. When repair is false, it emits ERR_NON_ASCII_ENCODING diagnostics;
 // when repair is true, it performs lossless ASCII transliteration.
 func ScanAndRepairEncoding(raw []byte, repair bool) ([]byte, []Diagnostic, bool, []string) {
+	if isCleanASCII(raw) {
+		return raw, nil, false, nil
+	}
 	var diags []Diagnostic
 	var repairs []string
 	hadMojibake := false
@@ -185,4 +207,92 @@ func ScanAndRepairEncoding(raw []byte, repair bool) ([]byte, []Diagnostic, bool,
 		repairs = append(repairs, fmt.Sprintf("transliterated %d non-ASCII/Windows-1252 characters to clean ASCII", replacedCount))
 	}
 	return out.Bytes(), nil, hadMojibake, repairs
+}
+
+// ScanAndRepairXMLEncoding validates UTF-8 encoding for LEDES XML payloads (valid UTF-8 >= 0x80
+// characters are spec-valid per XML 1.0 and pass untouched). Invalid non-UTF-8 Windows-1252/Latin-1
+// bytes emit ERR_NON_ASCII_ENCODING when repair is false or transcode to UTF-8 runes when repair
+// is true without injecting unescaped ASCII XML delimiters.
+func ScanAndRepairXMLEncoding(raw []byte, repair bool) ([]byte, []Diagnostic, bool, []string) {
+	if isCleanASCII(raw) || utf8.Valid(raw) {
+		return raw, nil, false, nil
+	}
+	var diags []Diagnostic
+	var out bytes.Buffer
+	if repair {
+		out.Grow(len(raw) + 32)
+	}
+	line := 1
+	col := 1
+	lineReported := false
+	replacedCount := 0
+
+	for i := 0; i < len(raw); {
+		b := raw[i]
+		if b == '\n' {
+			if repair {
+				out.WriteByte(b)
+			}
+			line++
+			col = 1
+			lineReported = false
+			i++
+			continue
+		}
+		if b < 0x80 {
+			if repair {
+				out.WriteByte(b)
+			}
+			col++
+			i++
+			continue
+		}
+		if b >= 0xC2 && utf8.FullRune(raw[i:]) {
+			r, size := utf8.DecodeRune(raw[i:])
+			if r != utf8.RuneError && size > 1 {
+				if repair {
+					out.Write(raw[i : i+size])
+				}
+				i += size
+				col++
+				continue
+			}
+		}
+
+		if !repair && !lineReported {
+			detail := fmt.Sprintf("invalid non-UTF-8 byte 0x%02X", b)
+			if b >= 0x91 && b <= 0x97 {
+				detail = fmt.Sprintf("Windows-1252 smart punctuation byte 0x%02X", b)
+			}
+			diags = append(diags, Diagnostic{
+				Severity: "error",
+				Code:     "ERR_NON_ASCII_ENCODING",
+				Line:     line,
+				Column:   col,
+				Message:  fmt.Sprintf("%s detected in XML at line %d, col %d; LEDES XML requires valid UTF-8 (use ?repair=mojibake to transcode)", detail, line, col),
+			})
+			lineReported = true
+		}
+		if repair {
+			if rep, ok := cp1252ToRune[b]; ok {
+				out.WriteRune(rep)
+			} else if b >= 0xA0 {
+				out.WriteRune(rune(b))
+			} else {
+				out.WriteRune('\uFFFD')
+			}
+			replacedCount++
+		}
+		i++
+		col++
+	}
+
+	if !repair {
+		return raw, diags, len(diags) > 0, nil
+	}
+	var repairs []string
+	if replacedCount > 0 {
+		repairs = append(repairs, fmt.Sprintf("transcoded %d non-UTF-8 Windows-1252 bytes in XML to UTF-8", replacedCount))
+	}
+	return out.Bytes(), nil, replacedCount > 0, repairs
 }

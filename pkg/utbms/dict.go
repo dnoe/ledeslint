@@ -265,6 +265,16 @@ var entries = []Entry{
 	{Code: "LC", Category: CategoryTimekeeperClass, CodeSet: "LEDES-LOC2014", Label: "Legal Consultant"},
 	{Code: "SA", Category: CategoryTimekeeperClass, CodeSet: "LEDES-LOC2014", Label: "Senior Associate"},
 	{Code: "SP", Category: CategoryTimekeeperClass, CodeSet: "LEDES-LOC2014", Label: "Senior Paralegal"},
+	{Code: "PARTNER", Category: CategoryTimekeeperClass, CodeSet: "LEDES-XML", Label: "Partner"},
+	{Code: "ASSOCIATE", Category: CategoryTimekeeperClass, CodeSet: "LEDES-XML", Label: "Associate"},
+	{Code: "SENIOR COUNSEL", Category: CategoryTimekeeperClass, CodeSet: "LEDES-XML", Label: "Senior Counsel"},
+	{Code: "OF COUNSEL", Category: CategoryTimekeeperClass, CodeSet: "LEDES-XML", Label: "Of Counsel"},
+	{Code: "PARALEGAL", Category: CategoryTimekeeperClass, CodeSet: "LEDES-XML", Label: "Paralegal"},
+	{Code: "LEGAL ASSISTANT", Category: CategoryTimekeeperClass, CodeSet: "LEDES-XML", Label: "Legal Assistant"},
+	{Code: "LAW CLERK", Category: CategoryTimekeeperClass, CodeSet: "LEDES-XML", Label: "Law Clerk"},
+	{Code: "SENIOR ASSOCIATE", Category: CategoryTimekeeperClass, CodeSet: "LEDES-XML", Label: "Senior Associate"},
+	{Code: "SENIOR PARALEGAL", Category: CategoryTimekeeperClass, CodeSet: "LEDES-XML", Label: "Senior Paralegal"},
+	{Code: "LEGAL CONSULTANT", Category: CategoryTimekeeperClass, CodeSet: "LEDES-XML", Label: "Legal Consultant"},
 
 	// Adjustment / Line Types
 	{Code: "F", Category: CategoryAdjustmentType, CodeSet: "LEDES", Label: "Fee Line Item"},

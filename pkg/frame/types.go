@@ -171,11 +171,13 @@ type LineItem struct {
 	TimekeeperClass    string    `json:"timekeeper_classification,omitempty"`
 	Description        string    `json:"description"`
 	DescColOffset      int       `json:"desc_col_offset,omitempty"`
+	ChargeType         string    `json:"charge_type,omitempty"`
+	BaseAmountMinor    int64     `json:"base_amount_minor,omitempty"`
+	BaseAmountRaw      string    `json:"base_amount_raw,omitempty"`
 	TaxRateE6          int64     `json:"tax_rate_e6,omitempty"`
 	TaxRateRaw         string    `json:"tax_rate_raw,omitempty"`
 	TaxTotalMinor      int64     `json:"tax_total_minor,omitempty"`
 	TaxTotalRaw        string    `json:"tax_total_raw,omitempty"`
 	TaxType            string    `json:"tax_type,omitempty"`
 	Taxes              []LineTax `json:"taxes,omitempty"`
-	RawFields          []string  `json:"-"`
 }

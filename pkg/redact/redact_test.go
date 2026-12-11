@@ -116,3 +116,33 @@ func TestRedactCompletenessUTF8AndAbbreviations(t *testing.T) {
 		}
 	}
 }
+
+func TestRedactEdgeCasesNIT650(t *testing.T) {
+	nar := RedactNarrative("salt1", "Draft Acme motion (1.6 hrs);review confidential;memo with Jones.")
+	if !strings.Contains(nar, "(1.6 hrs);") {
+		t.Fatalf("(1.6 hrs) marker corrupted: %q", nar)
+	}
+	if strings.Contains(nar, "Acme") || strings.Contains(nar, "confidential") || strings.Contains(nar, "Jones") || !strings.Contains(nar, ";") {
+		t.Fatalf("a;b internal semicolon leaked or lost delimiter: %q", nar)
+	}
+
+	// Verify 48-bit (12 hex chars) maskID and preservation of explicit bad "0.00" INVOICE_TOTAL.
+	id := maskID("salt", "invoice_number", "INV", "INV-1")
+	if len(strings.TrimPrefix(id, "INV-")) != 12 {
+		t.Fatalf("expected 48-bit (12 hex char) maskID, got %q", id)
+	}
+	badTotIn := "LEDES1998B[]\n" +
+		strings.Join(frame.Headers1998B, "|") + "[]\n" +
+		"20261130|INV-BAD|CL-1|M-1|0.00|20261101|20261130|Secret Project|1|F|1.0000|0.00|500.00|20261112|L310||A103|TK-1|Draft Secret brief (1.0).|LF-1|500.0000|J. Doe|PT|CM-1[]\n"
+	redBad, err := Redact([]byte(badTotIn), Options{Salt: "s"})
+	if err != nil {
+		t.Fatalf("Redact bad total: %v", err)
+	}
+	rDoc, err := frame.Parse(redBad, frame.ParseOptions{})
+	if err != nil {
+		t.Fatalf("re-parse redacted bad total: %v", err)
+	}
+	if rDoc.Invoices[0].ReportedTotalMinor != 0 || rDoc.Invoices[0].ReportedTotalRaw != "0.00" {
+		t.Fatalf("expected explicit bad 0.00 total to be preserved after Redact, got %+v", rDoc.Invoices[0])
+	}
+}

@@ -69,8 +69,8 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 		RawBytes: len(raw),
 	}
 
-	// Check non-ASCII mojibake if requested/detected
-	cleaned, encDiags, hadMojibake, encRepairs := ScanAndRepairEncoding(trimmed, opts.RepairMojibake)
+	// Check non-ASCII mojibake if requested/detected (UTF-8 XML is valid per XML 1.0)
+	cleaned, encDiags, hadMojibake, encRepairs := ScanAndRepairXMLEncoding(trimmed, opts.RepairMojibake)
 	doc.HadMojibake = hadMojibake
 	doc.Diagnostics = append(doc.Diagnostics, encDiags...)
 	doc.Repairs = append(doc.Repairs, encRepairs...)
@@ -90,6 +90,30 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 	type matterInfo struct {
 		lfMatterID, clMatterID, name, taxID, poNumber string
 	}
+	type tkSummaryEntry struct {
+		id, first, last, name, level string
+	}
+	type pendingAmt struct {
+		raw   string
+		field string
+		line  int
+	}
+	type pendingLineTax struct {
+		rateRaw  string
+		rateLine int
+		amtRaw   string
+		amtLine  int
+		taxType  string
+	}
+	type pendingLine struct {
+		item       LineItem
+		openLine   int
+		totalLine  int
+		baseLine   int
+		adjRaws    []pendingAmt
+		taxRaws    []pendingLineTax
+		isDiscCred bool
+	}
 
 	var stack []string
 	var curText strings.Builder
@@ -97,26 +121,32 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 	var client entityInfo
 	var matter matterInfo
 	var curInv *Invoice
-	var curLine *LineItem
-	var curTax struct {
-		rate, total, taxType string
-	}
+	var curLineMeta *pendingLine
+	var pendingLines []*pendingLine
+	var pendingHeaderTaxes []pendingAmt
+	tkSummaries := make(map[string]tkSummaryEntry)
+
+	var curTax pendingLineTax
 	var curExt *ExtendHeader
 	inTax := false
 	inTK := false
-	var tkFirst, tkLast, tkID, tkClass string
+	inTKSum := false
+	var tkFirst, tkLast, tkID, tkClass, tkName string
+	var curTKSum tkSummaryEntry
 
 	var rawInvTotal, rawInvTotalField string
+	var rawInvTotalLine int
 	var rawInvNet, rawInvNetField string
+	var rawInvNetLine int
 	var rawInvTax, rawInvTaxField string
-	var seenLineNums map[int]bool
+	var rawInvTaxLine int
+	var invOpenLine int
+	var matterStartIdx int
 
-	nextLineNum := 0
 	maxInv, maxLines := EffectiveLimits(opts)
 	totalLineItems := 0
 
-	addDecimalErr := func(field, rawVal string, err error) {
-		line, _ := dec.InputPos()
+	addDecimalErrAt := func(line int, field, rawVal string, err error) {
 		doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
 			Severity: "error",
 			Code:     "ERR_INVALID_DECIMAL",
@@ -125,8 +155,7 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 			Message:  fmt.Sprintf("invalid %s %q: %v", field, previewDiagStr(rawVal), err),
 		})
 	}
-	addOverflowErr := func(field, msg string) {
-		line, _ := dec.InputPos()
+	addOverflowErrAt := func(line int, field, msg string) {
 		doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
 			Severity: "error",
 			Code:     "ERR_DECIMAL_OVERFLOW",
@@ -134,6 +163,17 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 			Field:    field,
 			Message:  msg,
 		})
+	}
+	requireNonEmptyAt := func(line int, field, val string) {
+		if strings.TrimSpace(val) == "" {
+			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+				Severity: "error",
+				Code:     "ERR_MISSING_REQUIRED_FIELD",
+				Line:     line,
+				Field:    field,
+				Message:  fmt.Sprintf("missing required field %s at line %d", field, line),
+			})
+		}
 	}
 	checkXMLDate := func(field, rawVal string) string {
 		trimmedVal := strings.TrimSpace(rawVal)
@@ -153,7 +193,8 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 		}
 		return NormalizeDate(trimmedVal)
 	}
-	resolveInvoiceTotals := func() {
+
+	flushInv := func() {
 		if curInv == nil {
 			return
 		}
@@ -161,47 +202,279 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 		if rawInvTotal != "" {
 			v, err := ParseMinor(rawInvTotal, ms)
 			if err != nil {
-				addDecimalErr(rawInvTotalField, rawInvTotal, err)
+				addDecimalErrAt(rawInvTotalLine, rawInvTotalField, rawInvTotal, err)
 			} else {
 				curInv.ReportedTotalMinor = v
 			}
-			rawInvTotal = ""
 		}
 		if rawInvNet != "" {
 			v, err := ParseMinor(rawInvNet, ms)
 			if err != nil {
-				addDecimalErr(rawInvNetField, rawInvNet, err)
+				addDecimalErrAt(rawInvNetLine, rawInvNetField, rawInvNet, err)
 			} else {
 				curInv.ReportedNetTotalMinor = v
 			}
-			rawInvNet = ""
 		}
 		if rawInvTax != "" {
 			v, err := ParseMinor(rawInvTax, ms)
 			if err != nil {
-				addDecimalErr(rawInvTaxField, rawInvTax, err)
+				addDecimalErrAt(rawInvTaxLine, rawInvTaxField, rawInvTax, err)
 			} else {
 				curInv.ReportedTaxTotalMinor = v
 			}
-			rawInvTax = ""
 		}
-	}
-
-	flushInv := func() {
-		if curInv != nil {
-			resolveInvoiceTotals()
-			if isISODateStr(curInv.BillingStartDate) && isISODateStr(curInv.BillingEndDate) && curInv.BillingStartDate > curInv.BillingEndDate {
-				line, _ := dec.InputPos()
-				doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
-					Severity: "error",
-					Code:     "ERR_DATE_OUT_OF_PERIOD",
-					Line:     line,
-					Field:    "BILLING_START_DATE",
-					Message:  fmt.Sprintf("invoice %s BILLING_START_DATE (%s) exceeds BILLING_END_DATE (%s)", curInv.InvoiceNumber, curInv.BillingStartDate, curInv.BillingEndDate),
-				})
+		for _, ht := range pendingHeaderTaxes {
+			tx, err := ParseMinor(ht.raw, ms)
+			if err != nil {
+				addDecimalErrAt(ht.line, ht.field, ht.raw, err)
+				continue
 			}
-			doc.Invoices = append(doc.Invoices, *curInv)
-			curInv = nil
+			if curInv.ReportedTaxTotalRaw == "" {
+				if newRep, ok := AddInt64Checked(curInv.ReportedTaxTotalMinor, tx); ok {
+					curInv.ReportedTaxTotalMinor = newRep
+				} else {
+					addOverflowErrAt(ht.line, "tx_amt", "invoice reported tax total overflows int64")
+				}
+			}
+			if newComp, ok := AddInt64Checked(curInv.ComputedTaxMinor, tx); ok {
+				curInv.ComputedTaxMinor = newComp
+			} else {
+				addOverflowErrAt(ht.line, "tx_amt", "invoice computed tax total overflows int64")
+			}
+		}
+
+		// Verify mandatory invoice header fields.
+		hasMatterID := strings.TrimSpace(curInv.LawFirmMatterID) != ""
+		if !hasMatterID {
+			for _, pl := range pendingLines {
+				if strings.TrimSpace(pl.item.LawFirmMatterID) != "" {
+					hasMatterID = true
+					break
+				}
+			}
+		}
+		requireNonEmptyAt(invOpenLine, "INVOICE_NUMBER", curInv.InvoiceNumber)
+		requireNonEmptyAt(invOpenLine, "INVOICE_DATE", curInv.InvoiceDate)
+		requireNonEmptyAt(invOpenLine, "CLIENT_ID", curInv.ClientID)
+		requireNonEmptyAt(invOpenLine, "LAW_FIRM_ID", curInv.LawFirmID)
+		if !hasMatterID {
+			requireNonEmptyAt(invOpenLine, "LAW_FIRM_MATTER_ID", "")
+		}
+		requireNonEmptyAt(invOpenLine, "INVOICE_TOTAL", curInv.ReportedTotalRaw)
+
+		// Pass 1: parse explicit line numbers and check duplicates.
+		seenLineNums := make(map[int]bool, len(pendingLines))
+		maxExplicit := 0
+		for _, pl := range pendingLines {
+			if pl.item.LineNumberRaw != "" {
+				n, lErr := strconv.Atoi(pl.item.LineNumberRaw)
+				if lErr != nil || n <= 0 {
+					doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+						Severity: "error",
+						Code:     "ERR_INVALID_LINE_NUMBER",
+						Line:     pl.openLine,
+						Field:    "LINE_ITEM_NUMBER",
+						Message:  fmt.Sprintf("invalid line_item_number %q (expected positive integer)", previewDiagStr(pl.item.LineNumberRaw)),
+					})
+				} else {
+					pl.item.LineNumber = n
+					if n > maxExplicit {
+						maxExplicit = n
+					}
+					if seenLineNums[n] {
+						doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+							Severity: "error",
+							Code:     "ERR_DUPLICATE_LINE_NUMBER",
+							Line:     pl.openLine,
+							Field:    "LINE_ITEM_NUMBER",
+							Message:  fmt.Sprintf("invoice %s has duplicate line_item_number %d", curInv.InvoiceNumber, n),
+						})
+					} else {
+						seenLineNums[n] = true
+					}
+				}
+			}
+		}
+
+		autoLineNum := maxExplicit
+		for _, pl := range pendingLines {
+			li := &pl.item
+			if li.LineNumber <= 0 && li.LineNumberRaw == "" {
+				autoLineNum++
+				for seenLineNums[autoLineNum] {
+					autoLineNum++
+				}
+				li.LineNumber = autoLineNum
+				seenLineNums[autoLineNum] = true
+			}
+			if li.RowIndex <= 0 {
+				li.RowIndex = li.LineNumber
+			}
+
+			// Backfill missing timekeeper attributes from <tksum>.
+			if li.TimekeeperID != "" {
+				if sumTK, ok := tkSummaries[li.TimekeeperID]; ok {
+					if li.TimekeeperFirst == "" {
+						li.TimekeeperFirst = sumTK.first
+					}
+					if li.TimekeeperLast == "" {
+						li.TimekeeperLast = sumTK.last
+					}
+					if li.TimekeeperName == "" {
+						if sumTK.name != "" {
+							li.TimekeeperName = sumTK.name
+						} else {
+							li.TimekeeperName = strings.TrimSpace(sumTK.first + " " + sumTK.last)
+						}
+					}
+					if li.TimekeeperClass == "" && sumTK.level != "" {
+						li.TimekeeperClass = strings.ToUpper(sumTK.level)
+					}
+				}
+			}
+
+			// Parse line adjustments (<adjustment_amount> + <item_disc_cred_amount> / <disc_cred_amount>).
+			var adjSum int64
+			for idxAdj, a := range pl.adjRaws {
+				v, err := ParseMinor(a.raw, ms)
+				if err != nil {
+					addDecimalErrAt(a.line, a.field, a.raw, err)
+					continue
+				}
+				var addOK bool
+				adjSum, addOK = AddInt64Checked(adjSum, v)
+				if !addOK {
+					addOverflowErrAt(a.line, a.field, fmt.Sprintf("line %d adjustment overflows int64", li.LineNumber))
+				}
+				if idxAdj == 0 && len(pl.adjRaws) == 1 {
+					li.AdjustmentRaw = a.raw
+				}
+			}
+			li.AdjustmentMinor = adjSum
+
+			if li.BaseAmountRaw != "" {
+				v, err := ParseMinor(li.BaseAmountRaw, ms)
+				if err != nil {
+					addDecimalErrAt(pl.baseLine, "base_amount", li.BaseAmountRaw, err)
+				} else {
+					li.BaseAmountMinor = v
+				}
+			}
+
+			if pl.isDiscCred && li.TotalRaw == "" && len(pl.adjRaws) > 0 {
+				li.ReportedTotalMinor = li.AdjustmentMinor
+				li.TotalRaw = FormatMinor(li.AdjustmentMinor, ms)
+			} else if li.TotalRaw != "" {
+				v, err := ParseMinor(li.TotalRaw, ms)
+				if err != nil {
+					addDecimalErrAt(pl.totalLine, "total_amount", li.TotalRaw, err)
+				} else {
+					li.ReportedTotalMinor = v
+				}
+			}
+
+			for _, pt := range pl.taxRaws {
+				var lt LineTax
+				if pt.rateRaw != "" {
+					lt.RateRaw = pt.rateRaw
+					v, err := ParseScaledE6(pt.rateRaw)
+					if err != nil {
+						addDecimalErrAt(pt.rateLine, "tx_rate", pt.rateRaw, err)
+					} else {
+						lt.RateE6 = v
+					}
+				}
+				if pt.amtRaw != "" {
+					lt.TotalRaw = pt.amtRaw
+					v, err := ParseMinor(pt.amtRaw, ms)
+					if err != nil {
+						addDecimalErrAt(pt.amtLine, "tx_amt", pt.amtRaw, err)
+					} else {
+						lt.TotalMinor = v
+						if newTax, ok := AddInt64Checked(curInv.ComputedTaxMinor, v); ok {
+							curInv.ComputedTaxMinor = newTax
+						} else {
+							addOverflowErrAt(pt.amtLine, "tx_amt", "invoice tax total overflows int64")
+						}
+					}
+				}
+				if pt.taxType != "" {
+					lt.Type = strings.ToUpper(pt.taxType)
+				}
+				li.Taxes = append(li.Taxes, lt)
+				if len(li.Taxes) == 1 {
+					li.TaxRateE6 = lt.RateE6
+					li.TaxRateRaw = lt.RateRaw
+					li.TaxTotalMinor = lt.TotalMinor
+					li.TaxTotalRaw = lt.TotalRaw
+					li.TaxType = lt.Type
+				} else {
+					if newRate, ok := AddInt64Checked(li.TaxRateE6, lt.RateE6); ok {
+						li.TaxRateE6 = newRate
+					} else {
+						addOverflowErrAt(pt.rateLine, "tx_rate", "line tax rate sum overflows int64")
+					}
+					if newTot, ok := AddInt64Checked(li.TaxTotalMinor, lt.TotalMinor); ok {
+						li.TaxTotalMinor = newTot
+					} else {
+						addOverflowErrAt(pt.amtLine, "tx_amt", "line tax total sum overflows int64")
+					}
+					li.TaxRateRaw = ""
+					li.TaxTotalRaw = ""
+					if lt.Type != "" && !strings.Contains(li.TaxType, lt.Type) {
+						if li.TaxType == "" {
+							li.TaxType = lt.Type
+						} else {
+							li.TaxType += "+" + lt.Type
+						}
+					}
+				}
+			}
+
+			// Enforce mandatory line item fields matching pipe dialects.
+			requireNonEmptyAt(pl.openLine, "LINE_ITEM_TOTAL", li.TotalRaw)
+			if li.Type == "F" || li.Type == "E" {
+				if !(strings.EqualFold(li.ChargeType, "F") && li.BaseAmountRaw != "") {
+					requireNonEmptyAt(pl.openLine, "LINE_ITEM_NUMBER_OF_UNITS", li.UnitsRaw)
+					requireNonEmptyAt(pl.openLine, "LINE_ITEM_UNIT_COST", li.RateRaw)
+				}
+			}
+			if li.Type == "F" {
+				requireNonEmptyAt(pl.openLine, "TIMEKEEPER_ID", li.TimekeeperID)
+				requireNonEmptyAt(pl.openLine, "TIMEKEEPER_CLASSIFICATION", li.TimekeeperClass)
+			}
+
+			var compTot int64
+			var ok bool
+			if strings.EqualFold(li.ChargeType, "F") && li.UnitsE4 == 0 && li.RateE4 == 0 && li.BaseAmountRaw != "" {
+				compTot, ok = AddInt64Checked(li.BaseAmountMinor, li.AdjustmentMinor)
+			} else {
+				compTot, ok = CalcLineTotalMinorChecked(li.UnitsE4, li.RateE4, li.AdjustmentMinor, ms, rounding)
+			}
+			if !ok {
+				addOverflowErrAt(pl.openLine, "total_amount", fmt.Sprintf("line %d total overflows int64", li.LineNumber))
+			} else {
+				li.ComputedTotalMinor = compTot
+			}
+			if newNet, ok := AddInt64Checked(curInv.ComputedNetMinor, li.ReportedTotalMinor); ok {
+				curInv.ComputedNetMinor = newNet
+			} else {
+				addOverflowErrAt(pl.openLine, "total_amount", fmt.Sprintf("invoice %s net total sum overflows int64", curInv.InvoiceNumber))
+			}
+			curInv.LineItems = append(curInv.LineItems, *li)
+		}
+
+		doc.Invoices = append(doc.Invoices, *curInv)
+		curInv = nil
+		pendingLines = nil
+		pendingHeaderTaxes = nil
+		rawInvTotal, rawInvTotalField, rawInvTotalLine = "", "", 0
+		rawInvNet, rawInvNetField, rawInvNetLine = "", "", 0
+		rawInvTax, rawInvTaxField, rawInvTaxLine = "", "", 0
+		invOpenLine = 0
+		matterStartIdx = 0
+		for k := range tkSummaries {
+			delete(tkSummaries, k)
 		}
 	}
 
@@ -263,16 +536,33 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 				firm = entityInfo{}
 				client = entityInfo{}
 				matter = matterInfo{}
+				for k := range tkSummaries {
+					delete(tkSummaries, k)
+				}
 			case "client":
 				client = entityInfo{}
 				matter = matterInfo{}
+				for k := range tkSummaries {
+					delete(tkSummaries, k)
+				}
 			case "matter":
 				matter = matterInfo{}
+				if curInv != nil {
+					matterStartIdx = len(pendingLines)
+				} else {
+					for k := range tkSummaries {
+						delete(tkSummaries, k)
+					}
+				}
+			case "tksum":
+				inTKSum = true
+				curTKSum = tkSummaryEntry{}
 			case "invoice":
 				flushInv()
 				if len(doc.Invoices) >= maxInv {
 					return nil, fmt.Errorf("%w: invoice count exceeds maximum (%d)", ErrPayloadTooLarge, maxInv)
 				}
+				invOpenLine, _ = dec.InputPos()
 				curInv = &Invoice{
 					Currency:        "USD",
 					MinorScale:      2,
@@ -300,56 +590,67 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 					MatterTaxID:     matter.taxID,
 					PONumber:        matter.poNumber,
 				}
-				rawInvTotal, rawInvTotalField = "", ""
-				rawInvNet, rawInvNetField = "", ""
-				rawInvTax, rawInvTaxField = "", ""
-				seenLineNums = make(map[int]bool)
-				nextLineNum = 0
-			case "fee", "expense", "inv_adj", "line_item":
+				rawInvTotal, rawInvTotalField, rawInvTotalLine = "", "", 0
+				rawInvNet, rawInvNetField, rawInvNetLine = "", "", 0
+				rawInvTax, rawInvTaxField, rawInvTaxLine = "", "", 0
+				pendingLines = nil
+				pendingHeaderTaxes = nil
+				matterStartIdx = 0
+			case "fee", "expense", "inv_adj", "line_item", "inv_disc_cred", "matter_disc_cred", "matter_adj":
 				if curInv == nil {
 					if len(doc.Invoices) >= maxInv {
 						return nil, fmt.Errorf("%w: invoice count exceeds maximum (%d)", ErrPayloadTooLarge, maxInv)
 					}
+					invOpenLine, _ = dec.InputPos()
 					curInv = &Invoice{Currency: "USD", MinorScale: 2}
-					seenLineNums = make(map[int]bool)
 				}
 				totalLineItems++
 				if totalLineItems > maxLines {
 					return nil, fmt.Errorf("%w: line item count exceeds maximum (%d)", ErrPayloadTooLarge, maxLines)
 				}
-				nextLineNum++
+				openLine, _ := dec.InputPos()
 				typ := "F"
-				if name == "expense" {
+				isDiscCred := false
+				switch name {
+				case "expense":
 					typ = "E"
-				} else if name == "inv_adj" {
+				case "inv_adj":
 					typ = "IF"
+				case "inv_disc_cred", "matter_disc_cred", "matter_adj":
+					typ = "IF"
+					isDiscCred = true
 				}
-				curLine = &LineItem{
-					RowIndex:   nextLineNum,
-					LineNumber: nextLineNum,
-					Type:       typ,
+				curLineMeta = &pendingLine{
+					openLine:   openLine,
+					isDiscCred: isDiscCred,
+					item: LineItem{
+						RowIndex:        len(pendingLines) + 1,
+						Type:            typ,
+						LawFirmMatterID: firstNonEmptyStr(matter.lfMatterID, curInv.LawFirmMatterID),
+						ClientMatterID:  firstNonEmptyStr(matter.clMatterID, curInv.ClientMatterID),
+					},
 				}
 				for _, attr := range t.Attr {
 					if strings.EqualFold(attr.Name.Local, "type") {
 						v := strings.ToUpper(strings.TrimSpace(attr.Value))
 						switch v {
 						case "EXPENSE":
-							curLine.Type = "E"
+							curLineMeta.item.Type = "E"
 						case "FEE":
-							curLine.Type = "F"
+							curLineMeta.item.Type = "F"
 						default:
 							if v != "" {
-								curLine.Type = v
+								curLineMeta.item.Type = v
 							}
 						}
 					}
 				}
 			case "tax":
 				inTax = true
-				curTax.rate, curTax.total, curTax.taxType = "", "", ""
+				curTax = pendingLineTax{}
 			case "tk", "timekeeper":
 				inTK = true
-				tkFirst, tkLast, tkID, tkClass = "", "", "", ""
+				tkFirst, tkLast, tkID, tkClass, tkName = "", "", "", "", ""
 			case "extend_header":
 				doc.Dialect = DialectXML21
 				curExt = &ExtendHeader{}
@@ -423,105 +724,66 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 
 			case inTax && name == "tax":
 				inTax = false
-				if curLine != nil {
-					var lt LineTax
-					if curTax.rate != "" {
-						lt.RateRaw = curTax.rate
-						v, err := ParseScaledE6(curTax.rate)
-						if err != nil {
-							addDecimalErr("tx_rate", curTax.rate, err)
-						} else {
-							lt.RateE6 = v
-						}
-					}
-					if curTax.total != "" && curInv != nil {
-						lt.TotalRaw = curTax.total
-						v, err := ParseMinor(curTax.total, curInv.MinorScale)
-						if err != nil {
-							addDecimalErr("tx_amt", curTax.total, err)
-						} else {
-							lt.TotalMinor = v
-							if newTax, ok := AddInt64Checked(curInv.ComputedTaxMinor, v); ok {
-								curInv.ComputedTaxMinor = newTax
-							} else {
-								addOverflowErr("tx_amt", "invoice tax total overflows int64")
-							}
-						}
-					}
-					if curTax.taxType != "" {
-						lt.Type = strings.ToUpper(curTax.taxType)
-					}
-					curLine.Taxes = append(curLine.Taxes, lt)
-					if len(curLine.Taxes) == 1 {
-						curLine.TaxRateE6 = lt.RateE6
-						curLine.TaxRateRaw = lt.RateRaw
-						curLine.TaxTotalMinor = lt.TotalMinor
-						curLine.TaxTotalRaw = lt.TotalRaw
-						curLine.TaxType = lt.Type
-					} else {
-						if newRate, ok := AddInt64Checked(curLine.TaxRateE6, lt.RateE6); ok {
-							curLine.TaxRateE6 = newRate
-						} else {
-							addOverflowErr("tx_rate", "line tax rate sum overflows int64")
-						}
-						if newTot, ok := AddInt64Checked(curLine.TaxTotalMinor, lt.TotalMinor); ok {
-							curLine.TaxTotalMinor = newTot
-						} else {
-							addOverflowErr("tx_amt", "line tax total sum overflows int64")
-						}
-						curLine.TaxRateRaw = ""
-						curLine.TaxTotalRaw = ""
-						if lt.Type != "" && !strings.Contains(curLine.TaxType, lt.Type) {
-							if curLine.TaxType == "" {
-								curLine.TaxType = lt.Type
-							} else {
-								curLine.TaxType += "+" + lt.Type
-							}
-						}
-					}
-				} else if curInv != nil && curTax.total != "" {
-					tx, err := ParseMinor(curTax.total, curInv.MinorScale)
-					if err != nil {
-						addDecimalErr("tx_amt", curTax.total, err)
-					} else {
-						if curInv.ReportedTaxTotalRaw == "" {
-							if newRep, ok := AddInt64Checked(curInv.ReportedTaxTotalMinor, tx); ok {
-								curInv.ReportedTaxTotalMinor = newRep
-							} else {
-								addOverflowErr("tx_amt", "invoice reported tax total overflows int64")
-							}
-						}
-						if newComp, ok := AddInt64Checked(curInv.ComputedTaxMinor, tx); ok {
-							curInv.ComputedTaxMinor = newComp
-						} else {
-							addOverflowErr("tx_amt", "invoice computed tax total overflows int64")
-						}
-					}
+				if curLineMeta != nil {
+					curLineMeta.taxRaws = append(curLineMeta.taxRaws, curTax)
+				} else if curInv != nil && curTax.amtRaw != "" {
+					pendingHeaderTaxes = append(pendingHeaderTaxes, pendingAmt{
+						raw:   curTax.amtRaw,
+						field: "tx_amt",
+						line:  curTax.amtLine,
+					})
 				}
 
 			case inTax:
+				lineNo, _ := dec.InputPos()
 				switch name {
 				case "tx_rate", "tax_rate", "rate":
-					curTax.rate = val
+					curTax.rateRaw = val
+					curTax.rateLine = lineNo
 				case "tx_amt", "tax_total", "tax_amount", "total":
-					curTax.total = val
+					curTax.amtRaw = val
+					curTax.amtLine = lineNo
 				case "tx_type", "tax_type", "type":
 					curTax.taxType = val
 				}
 
+			case inTKSum && name == "tksum":
+				inTKSum = false
+				if curTKSum.id != "" {
+					tkSummaries[curTKSum.id] = curTKSum
+				}
+
+			case inTKSum:
+				switch name {
+				case "tk_id", "id", "timekeeper_id":
+					curTKSum.id = val
+				case "tk_fname", "first_name", "fname":
+					curTKSum.first = val
+				case "tk_lname", "last_name", "lname":
+					curTKSum.last = val
+				case "tk_name", "timekeeper_name":
+					curTKSum.name = val
+				case "tk_level", "classification", "level":
+					curTKSum.level = strings.ToUpper(val)
+				}
+
 			case inTK && (name == "tk" || name == "timekeeper"):
 				inTK = false
-				if curLine != nil {
+				if curLineMeta != nil {
 					if tkID != "" {
-						curLine.TimekeeperID = tkID
+						curLineMeta.item.TimekeeperID = tkID
 					}
 					if tkClass != "" {
-						curLine.TimekeeperClass = strings.ToUpper(tkClass)
+						curLineMeta.item.TimekeeperClass = strings.ToUpper(tkClass)
 					}
-					curLine.TimekeeperFirst = tkFirst
-					curLine.TimekeeperLast = tkLast
-					if curLine.TimekeeperName == "" {
-						curLine.TimekeeperName = strings.TrimSpace(tkFirst + " " + tkLast)
+					curLineMeta.item.TimekeeperFirst = tkFirst
+					curLineMeta.item.TimekeeperLast = tkLast
+					if curLineMeta.item.TimekeeperName == "" {
+						if tkName != "" {
+							curLineMeta.item.TimekeeperName = tkName
+						} else {
+							curLineMeta.item.TimekeeperName = strings.TrimSpace(tkFirst + " " + tkLast)
+						}
 					}
 				}
 
@@ -529,6 +791,8 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 				switch name {
 				case "tk_id", "id", "timekeeper_id":
 					tkID = val
+				case "tk_name", "timekeeper_name":
+					tkName = val
 				case "tk_fname", "first_name", "fname":
 					tkFirst = val
 				case "tk_lname", "last_name", "lname":
@@ -537,145 +801,98 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 					tkClass = val
 				}
 
-			case curLine != nil && (name == "fee" || name == "expense" || name == "inv_adj" || name == "line_item"):
+			case curLineMeta != nil && (name == "fee" || name == "expense" || name == "inv_adj" || name == "line_item" || name == "inv_disc_cred" || name == "matter_disc_cred" || name == "matter_adj"):
 				if curInv != nil {
-					ms := curInv.MinorScale
-					if curLine.LineNumberRaw != "" {
-						if n, lErr := strconv.Atoi(curLine.LineNumberRaw); lErr != nil || n <= 0 {
-							line, _ := dec.InputPos()
-							doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
-								Severity: "error",
-								Code:     "ERR_INVALID_LINE_NUMBER",
-								Line:     line,
-								Field:    "LINE_ITEM_NUMBER",
-								Message:  fmt.Sprintf("invalid line_item_number %q (expected positive integer)", previewDiagStr(curLine.LineNumberRaw)),
-							})
-						} else {
-							curLine.LineNumber = n
-						}
-					}
-					if seenLineNums != nil && curLine.LineNumber > 0 {
-						if seenLineNums[curLine.LineNumber] {
-							line, _ := dec.InputPos()
-							doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
-								Severity: "error",
-								Code:     "ERR_DUPLICATE_LINE_NUMBER",
-								Line:     line,
-								Field:    "LINE_ITEM_NUMBER",
-								Message:  fmt.Sprintf("invoice %s has duplicate line_item_number %d", curInv.InvoiceNumber, curLine.LineNumber),
-							})
-						} else {
-							seenLineNums[curLine.LineNumber] = true
-						}
-					}
-					compTot, ok := CalcLineTotalMinorChecked(curLine.UnitsE4, curLine.RateE4, curLine.AdjustmentMinor, ms, rounding)
-					if !ok {
-						addOverflowErr("total_amount", fmt.Sprintf("line %d total overflows int64", curLine.LineNumber))
-					} else {
-						curLine.ComputedTotalMinor = compTot
-					}
-					if newNet, ok := AddInt64Checked(curInv.ComputedNetMinor, curLine.ReportedTotalMinor); ok {
-						curInv.ComputedNetMinor = newNet
-					} else {
-						addOverflowErr("total_amount", fmt.Sprintf("invoice %s net total sum overflows int64", curInv.InvoiceNumber))
-					}
-					curLine.LawFirmMatterID = curInv.LawFirmMatterID
-					curLine.ClientMatterID = curInv.ClientMatterID
-					curInv.LineItems = append(curInv.LineItems, *curLine)
+					curLineMeta.item.LawFirmMatterID = firstNonEmptyStr(curLineMeta.item.LawFirmMatterID, matter.lfMatterID, curInv.LawFirmMatterID)
+					curLineMeta.item.ClientMatterID = firstNonEmptyStr(curLineMeta.item.ClientMatterID, matter.clMatterID, curInv.ClientMatterID)
+					pendingLines = append(pendingLines, curLineMeta)
 				}
-				curLine = nil
+				curLineMeta = nil
 
-			case curLine != nil:
-				ms := 2
-				if curInv != nil {
-					ms = curInv.MinorScale
-				}
+			case curLineMeta != nil:
+				lineNo, _ := dec.InputPos()
 				switch name {
 				case "line_item_number", "charge_date_num", "line_no":
-					curLine.LineNumberRaw = val
-					if n, err := strconv.Atoi(val); err == nil && n > 0 {
-						curLine.LineNumber = n
-					}
-				case "exp_fee_inv_adj_type", "charge_type", "type":
+					curLineMeta.item.LineNumberRaw = val
+				case "charge_type":
+					curLineMeta.item.ChargeType = strings.ToUpper(val)
+				case "exp_fee_inv_adj_type", "type", "disc_cred_category", "adj_type":
 					upper := strings.ToUpper(val)
 					switch upper {
-					case "EXPENSE":
-						curLine.Type = "E"
-					case "FEE":
-						curLine.Type = "F"
+					case "EXPENSE", "E":
+						if curLineMeta.isDiscCred {
+							curLineMeta.item.Type = "IE"
+						} else {
+							curLineMeta.item.Type = "E"
+						}
+					case "FEE", "F":
+						if curLineMeta.isDiscCred {
+							curLineMeta.item.Type = "IF"
+						} else {
+							curLineMeta.item.Type = "F"
+						}
 					default:
 						if upper != "" {
-							curLine.Type = upper
+							curLineMeta.item.Type = upper
 						}
 					}
 				case "charge_date", "line_item_date", "date":
-					curLine.Date = checkXMLDate("LINE_ITEM_DATE", val)
+					curLineMeta.item.Date = checkXMLDate("LINE_ITEM_DATE", val)
 				case "units", "line_item_number_of_units":
-					curLine.UnitsRaw = val
+					curLineMeta.item.UnitsRaw = val
 					if val != "" {
 						v, err := ParseScaledE4(val)
 						if err != nil {
-							addDecimalErr(name, val, err)
+							addDecimalErrAt(lineNo, name, val, err)
 						} else {
-							curLine.UnitsE4 = v
+							curLineMeta.item.UnitsE4 = v
 						}
 					}
 				case "rate", "line_item_unit_cost":
-					curLine.RateRaw = val
+					curLineMeta.item.RateRaw = val
 					if val != "" {
 						v, err := ParseScaledE4(val)
 						if err != nil {
-							addDecimalErr(name, val, err)
+							addDecimalErrAt(lineNo, name, val, err)
 						} else {
-							curLine.RateE4 = v
+							curLineMeta.item.RateE4 = v
 						}
 					}
-				case "base_amount", "adjustment_amount", "line_item_adjustment_amount":
-					if name != "base_amount" {
-						curLine.AdjustmentRaw = val
-						if val != "" {
-							v, err := ParseMinor(val, ms)
-							if err != nil {
-								addDecimalErr(name, val, err)
-							} else {
-								curLine.AdjustmentMinor = v
-							}
-						}
+				case "base_amount":
+					curLineMeta.item.BaseAmountRaw = val
+					curLineMeta.baseLine = lineNo
+				case "adjustment_amount", "line_item_adjustment_amount", "item_disc_cred_amount", "disc_cred_amount", "inv_disc_cred_amount", "matter_disc_cred_amount", "adj_amount":
+					if val != "" {
+						curLineMeta.adjRaws = append(curLineMeta.adjRaws, pendingAmt{raw: val, field: name, line: lineNo})
 					}
 				case "total_amount", "line_item_total":
-					curLine.TotalRaw = val
-					if val != "" {
-						v, err := ParseMinor(val, ms)
-						if err != nil {
-							addDecimalErr(name, val, err)
-						} else {
-							curLine.ReportedTotalMinor = v
-						}
-					}
+					curLineMeta.item.TotalRaw = val
+					curLineMeta.totalLine = lineNo
 				case "task_code", "line_item_task_code":
-					curLine.TaskCode = strings.ToUpper(val)
+					curLineMeta.item.TaskCode = strings.ToUpper(val)
 				case "expense_code", "line_item_expense_code":
-					curLine.ExpenseCode = strings.ToUpper(val)
+					curLineMeta.item.ExpenseCode = strings.ToUpper(val)
 				case "activity_code", "line_item_activity_code":
-					curLine.ActivityCode = strings.ToUpper(val)
+					curLineMeta.item.ActivityCode = strings.ToUpper(val)
 				case "tk_id", "timekeeper_id":
-					curLine.TimekeeperID = val
+					curLineMeta.item.TimekeeperID = val
 				case "tk_name", "timekeeper_name":
-					curLine.TimekeeperName = val
+					curLineMeta.item.TimekeeperName = val
 				case "tk_fname", "first_name", "fname":
-					curLine.TimekeeperFirst = val
+					curLineMeta.item.TimekeeperFirst = val
 				case "tk_lname", "last_name", "lname":
-					curLine.TimekeeperLast = val
+					curLineMeta.item.TimekeeperLast = val
 				case "tk_level", "timekeeper_classification":
-					curLine.TimekeeperClass = strings.ToUpper(val)
-				case "charge_desc", "description", "line_item_description":
-					curLine.Description = val
+					curLineMeta.item.TimekeeperClass = strings.ToUpper(val)
+				case "charge_desc", "description", "line_item_description", "disc_cred_desc", "inv_disc_cred_desc", "matter_disc_cred_desc", "adj_desc":
+					curLineMeta.item.Description = val
 				}
 
 			case curInv != nil && name == "invoice_info":
-				resolveInvoiceTotals()
+				// Totals are resolved in flushInv once final <inv_currency> is known.
 
 			case curInv != nil && (parent == "invoice" || parent == "invoice_info"):
+				lineNo, _ := dec.InputPos()
 				switch name {
 				case "inv_id", "invoice_number":
 					curInv.InvoiceNumber = val
@@ -696,14 +913,17 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 					curInv.ReportedTotalRaw = val
 					rawInvTotal = val
 					rawInvTotalField = name
+					rawInvTotalLine = lineNo
 				case "inv_net_total", "invoice_net_total":
 					curInv.ReportedNetTotalRaw = val
 					rawInvNet = val
 					rawInvNetField = name
+					rawInvNetLine = lineNo
 				case "inv_tax_total", "invoice_tax_total":
 					curInv.ReportedTaxTotalRaw = val
 					rawInvTax = val
 					rawInvTaxField = name
+					rawInvTaxLine = lineNo
 				case "account_type":
 					curInv.AccountType = val
 				case "cl_matter_id", "client_matter_id":
@@ -783,6 +1003,17 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 					curInv.PONumber = firstNonEmptyStr(curInv.PONumber, matter.poNumber)
 				}
 
+			case name == "matter" && curInv != nil:
+				for i := matterStartIdx; i < len(pendingLines); i++ {
+					if pendingLines[i].item.LawFirmMatterID == "" {
+						pendingLines[i].item.LawFirmMatterID = matter.lfMatterID
+					}
+					if pendingLines[i].item.ClientMatterID == "" {
+						pendingLines[i].item.ClientMatterID = matter.clMatterID
+					}
+				}
+				matter = matterInfo{}
+
 			case name == "invoice":
 				flushInv()
 			}
@@ -851,7 +1082,7 @@ func FormatXMLDocument(doc *Document, target Dialect) ([]byte, error) {
 			invTax = inv.ReportedTaxTotalMinor
 		}
 		invTot := inv.ReportedTotalMinor
-		if invTot == 0 && len(inv.LineItems) > 0 {
+		if invTot == 0 && inv.ReportedTotalRaw == "" && len(inv.LineItems) > 0 {
 			invTot = invNet + invTax
 		}
 
@@ -889,30 +1120,24 @@ func FormatXMLDocument(doc *Document, target Dialect) ([]byte, error) {
 		writeTag("      ", "state", inv.ClientState)
 		writeTag("      ", "zip", inv.ClientPostcode)
 		writeTag("      ", "country", inv.ClientCountry)
-		buf.WriteString("      <matter>\n")
-		writeTag("        ", "lf_matter_id", inv.LawFirmMatterID)
-		writeTag("        ", "cl_matter_id", inv.ClientMatterID)
-		writeTag("        ", "matter_name", inv.MatterName)
-		writeTag("        ", "matter_tax_id", inv.MatterTaxID)
-		writeTag("        ", "po_number", inv.PONumber)
-		buf.WriteString("        <invoice>\n")
-		buf.WriteString("          <invoice_info>\n")
-		writeTag("            ", "inv_id", inv.InvoiceNumber)
-		writeTag("            ", "inv_date", inv.InvoiceDate)
-		writeTag("            ", "inv_start_date", inv.BillingStartDate)
-		writeTag("            ", "inv_end_date", inv.BillingEndDate)
-		writeTag("            ", "inv_currency", cur)
-		writeTag("            ", "account_type", inv.AccountType)
-		writeTag("            ", "inv_desc", inv.Description)
-		writeTag("            ", "inv_net_total", FormatMinor(invNet, ms))
-		writeTag("            ", "inv_tax_total", FormatMinor(invTax, ms))
-		writeTag("            ", "inv_total_net_due", FormatMinor(invTot, ms))
+		buf.WriteString("      <invoice>\n")
+		buf.WriteString("        <invoice_info>\n")
+		writeTag("          ", "inv_id", inv.InvoiceNumber)
+		writeTag("          ", "inv_date", inv.InvoiceDate)
+		writeTag("          ", "inv_start_date", inv.BillingStartDate)
+		writeTag("          ", "inv_end_date", inv.BillingEndDate)
+		writeTag("          ", "inv_currency", cur)
+		writeTag("          ", "account_type", inv.AccountType)
+		writeTag("          ", "inv_desc", inv.Description)
+		writeTag("          ", "inv_net_total", FormatMinor(invNet, ms))
+		writeTag("          ", "inv_tax_total", FormatMinor(invTax, ms))
+		writeTag("          ", "inv_total_net_due", FormatMinor(invTot, ms))
 		if ver == "2.1" {
 			for _, rs := range inv.RegulatoryStatements {
-				writeTag("            ", "regulatory_statement", rs)
+				writeTag("          ", "regulatory_statement", rs)
 			}
 			for _, eh := range inv.ExtendHeaders {
-				buf.WriteString("            <extend_header")
+				buf.WriteString("          <extend_header")
 				if eh.Vendor != "" {
 					buf.WriteString(` vendor="`)
 					_ = xml.EscapeText(&buf, []byte(eh.Vendor))
@@ -938,78 +1163,126 @@ func FormatXMLDocument(doc *Document, target Dialect) ([]byte, error) {
 				buf.WriteString("</extend_header>\n")
 			}
 		}
-		buf.WriteString("          </invoice_info>\n")
+		buf.WriteString("        </invoice_info>\n")
 
 		if !hasLineTax && invTax != 0 {
-			buf.WriteString("          <tax>\n")
-			writeTag("            ", "tx_amt", FormatMinor(invTax, ms))
-			buf.WriteString("          </tax>\n")
+			buf.WriteString("        <tax>\n")
+			writeTag("          ", "tx_amt", FormatMinor(invTax, ms))
+			buf.WriteString("        </tax>\n")
 		}
 
-		for i, li := range inv.LineItems {
-			tag := "fee"
-			switch li.Type {
-			case "E":
-				tag = "expense"
-			case "IF", "IE":
-				tag = "inv_adj"
+		type xmlMatterKey struct {
+			lfMatterID string
+			clMatterID string
+		}
+		type xmlMatterGroup struct {
+			key   xmlMatterKey
+			items []LineItem
+		}
+		var matterGroups []xmlMatterGroup
+		groupIdxByKey := make(map[xmlMatterKey]int)
+		for _, li := range inv.LineItems {
+			mk := xmlMatterKey{
+				lfMatterID: firstNonEmptyStr(li.LawFirmMatterID, inv.LawFirmMatterID),
+				clMatterID: firstNonEmptyStr(li.ClientMatterID, inv.ClientMatterID),
 			}
-			lineNo := li.LineNumber
-			if lineNo <= 0 {
-				lineNo = i + 1
+			idx, ok := groupIdxByKey[mk]
+			if !ok {
+				idx = len(matterGroups)
+				groupIdxByKey[mk] = idx
+				matterGroups = append(matterGroups, xmlMatterGroup{key: mk})
 			}
-			buf.WriteString("          <" + tag)
-			if li.Type != "" {
-				buf.WriteString(` type="`)
-				_ = xml.EscapeText(&buf, []byte(li.Type))
-				buf.WriteByte('"')
+			matterGroups[idx].items = append(matterGroups[idx].items, li)
+		}
+		if len(matterGroups) == 0 {
+			matterGroups = append(matterGroups, xmlMatterGroup{
+				key: xmlMatterKey{
+					lfMatterID: inv.LawFirmMatterID,
+					clMatterID: inv.ClientMatterID,
+				},
+			})
+		}
+
+		globalLineIdx := 0
+		for mgIdx, mg := range matterGroups {
+			buf.WriteString("        <matter>\n")
+			writeTag("          ", "lf_matter_id", mg.key.lfMatterID)
+			writeTag("          ", "cl_matter_id", mg.key.clMatterID)
+			if mgIdx == 0 {
+				writeTag("          ", "matter_name", inv.MatterName)
+				writeTag("          ", "matter_tax_id", inv.MatterTaxID)
+				writeTag("          ", "po_number", inv.PONumber)
 			}
-			buf.WriteString(">\n")
-			writeTag("            ", "line_item_number", strconv.Itoa(lineNo))
-			writeTag("            ", "charge_date", li.Date)
-			writeTag("            ", "tk_id", li.TimekeeperID)
-			writeTag("            ", "tk_name", li.TimekeeperName)
-			writeTag("            ", "tk_fname", li.TimekeeperFirst)
-			writeTag("            ", "tk_lname", li.TimekeeperLast)
-			writeTag("            ", "tk_level", li.TimekeeperClass)
-			writeTag("            ", "task_code", li.TaskCode)
-			writeTag("            ", "activity_code", li.ActivityCode)
-			writeTag("            ", "expense_code", li.ExpenseCode)
-			writeTag("            ", "charge_desc", li.Description)
-			writeTag("            ", "units", FormatScaledE4(li.UnitsE4))
-			writeTag("            ", "rate", FormatScaledE4(li.RateE4))
-			if li.AdjustmentMinor != 0 {
-				writeTag("            ", "adjustment_amount", FormatMinor(li.AdjustmentMinor, ms))
-			}
-			lineNetMinor := li.ReportedTotalMinor
-			if li.TaxInclusive {
-				lineNetMinor -= li.TaxTotalMinor
-			}
-			writeTag("            ", "total_amount", FormatMinor(lineNetMinor, ms))
-			if len(li.Taxes) > 0 {
-				for _, lt := range li.Taxes {
-					buf.WriteString("            <tax>\n")
-					if lt.RateE6 != 0 {
-						writeTag("              ", "tx_rate", FormatScaledE6(lt.RateE6))
+			for _, li := range mg.items {
+				globalLineIdx++
+				tag := "fee"
+				switch li.Type {
+				case "E":
+					tag = "expense"
+				case "IF", "IE":
+					tag = "inv_adj"
+				}
+				lineNo := li.LineNumber
+				if lineNo <= 0 {
+					lineNo = globalLineIdx
+				}
+				buf.WriteString("          <" + tag)
+				if li.Type != "" {
+					buf.WriteString(` type="`)
+					_ = xml.EscapeText(&buf, []byte(li.Type))
+					buf.WriteByte('"')
+				}
+				buf.WriteString(">\n")
+				writeTag("            ", "line_item_number", strconv.Itoa(lineNo))
+				writeTag("            ", "charge_date", li.Date)
+				writeTag("            ", "charge_type", li.ChargeType)
+				writeTag("            ", "tk_id", li.TimekeeperID)
+				writeTag("            ", "tk_name", li.TimekeeperName)
+				writeTag("            ", "tk_fname", li.TimekeeperFirst)
+				writeTag("            ", "tk_lname", li.TimekeeperLast)
+				writeTag("            ", "tk_level", li.TimekeeperClass)
+				writeTag("            ", "task_code", li.TaskCode)
+				writeTag("            ", "activity_code", li.ActivityCode)
+				writeTag("            ", "expense_code", li.ExpenseCode)
+				writeTag("            ", "charge_desc", li.Description)
+				writeTag("            ", "units", FormatScaledE4(li.UnitsE4))
+				writeTag("            ", "rate", FormatScaledE4(li.RateE4))
+				if li.BaseAmountRaw != "" || li.BaseAmountMinor != 0 {
+					writeTag("            ", "base_amount", FormatMinor(li.BaseAmountMinor, ms))
+				}
+				if li.AdjustmentMinor != 0 {
+					writeTag("            ", "adjustment_amount", FormatMinor(li.AdjustmentMinor, ms))
+				}
+				lineNetMinor := li.ReportedTotalMinor
+				if li.TaxInclusive {
+					lineNetMinor -= li.TaxTotalMinor
+				}
+				writeTag("            ", "total_amount", FormatMinor(lineNetMinor, ms))
+				if len(li.Taxes) > 0 {
+					for _, lt := range li.Taxes {
+						buf.WriteString("            <tax>\n")
+						if lt.RateE6 != 0 {
+							writeTag("              ", "tx_rate", FormatScaledE6(lt.RateE6))
+						}
+						writeTag("              ", "tx_amt", FormatMinor(lt.TotalMinor, ms))
+						writeTag("              ", "tx_type", lt.Type)
+						buf.WriteString("            </tax>\n")
 					}
-					writeTag("              ", "tx_amt", FormatMinor(lt.TotalMinor, ms))
-					writeTag("              ", "tx_type", lt.Type)
+				} else if li.TaxRateE6 != 0 || li.TaxTotalMinor != 0 || li.TaxType != "" {
+					buf.WriteString("            <tax>\n")
+					if li.TaxRateE6 != 0 {
+						writeTag("              ", "tx_rate", FormatScaledE6(li.TaxRateE6))
+					}
+					writeTag("              ", "tx_amt", FormatMinor(li.TaxTotalMinor, ms))
+					writeTag("              ", "tx_type", li.TaxType)
 					buf.WriteString("            </tax>\n")
 				}
-			} else if li.TaxRateE6 != 0 || li.TaxTotalMinor != 0 || li.TaxType != "" {
-				buf.WriteString("            <tax>\n")
-				if li.TaxRateE6 != 0 {
-					writeTag("              ", "tx_rate", FormatScaledE6(li.TaxRateE6))
-				}
-				writeTag("              ", "tx_amt", FormatMinor(li.TaxTotalMinor, ms))
-				writeTag("              ", "tx_type", li.TaxType)
-				buf.WriteString("            </tax>\n")
+				buf.WriteString("          </" + tag + ">\n")
 			}
-			buf.WriteString("          </" + tag + ">\n")
+			buf.WriteString("        </matter>\n")
 		}
 
-		buf.WriteString("        </invoice>\n")
-		buf.WriteString("      </matter>\n")
+		buf.WriteString("      </invoice>\n")
 		buf.WriteString("    </client>\n")
 		buf.WriteString("  </firm>\n")
 	}

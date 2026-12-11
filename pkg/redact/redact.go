@@ -17,7 +17,7 @@ type Options struct {
 }
 
 var (
-	subTimePattern = regexp.MustCompile(`^\(\d+(?:\.\d+)?\)$`)
+	subTimePattern = regexp.MustCompile(`(?i)^\(\s*\d+(?:\.\d+)?(?:\s*(?:hrs?|hours?|h))?\s*\)`)
 	actionVerbs    = []string{"Draft", "Analyze", "Prepare", "Evaluate", "Revise", "Examine", "Compile", "Assess"}
 	neutralWords   = []string{"matter", "record", "filing", "clause", "issue", "section", "document", "motion", "brief", "schedule", "notice", "memorandum", "submission", "counsel", "evidence", "protocol"}
 )
@@ -45,7 +45,7 @@ func maskID(salt, kind, prefix, val string) string {
 		return ""
 	}
 	sum := hashToken(salt, kind, val)
-	return prefix + "-" + strings.ToUpper(hex.EncodeToString(sum[:3]))
+	return prefix + "-" + strings.ToUpper(hex.EncodeToString(sum[:6]))
 }
 
 func maskText(salt, kind, prefix, val string) string {
@@ -90,9 +90,20 @@ func RedactNarrative(salt, desc string) string {
 			continue
 		}
 
-		// Read contiguous non-whitespace token up to whitespace or trailing clause delimiter
+		if ch == '(' {
+			if loc := subTimePattern.FindStringIndex(desc[i:]); loc != nil && loc[0] == 0 {
+				end := i + loc[1]
+				if end == len(desc) || desc[end] == ' ' || desc[end] == '\t' || desc[end] == ';' || desc[end] == '.' || desc[end] == ',' {
+					out.WriteString(desc[i:end])
+					i = end
+					continue
+				}
+			}
+		}
+
+		// Read contiguous non-whitespace token up to whitespace or internal ';' delimiter
 		j := i
-		for j < len(desc) && desc[j] != ' ' && desc[j] != '\t' {
+		for j < len(desc) && desc[j] != ' ' && desc[j] != '\t' && desc[j] != ';' {
 			j++
 		}
 		tok := desc[i:j]
