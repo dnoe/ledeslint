@@ -35,4 +35,6 @@ jobs:
 
       - name: Fuzz smoke checks
         run: |
-          go test -fuzz="^FuzzParseLEDES$" -fuzztime=3s ./pkg/frame
+          go test -run=^$ -fuzz="^FuzzParseLEDES$" -fuzztime=3s ./pkg/frame
+          go test -run=^$ -fuzz="^FuzzUTBMS$" -fuzztime=2s ./pkg/utbms
+          go test -run=^$ -fuzz="^FuzzRedactLEDES$" -fuzztime=2s ./pkg/redact
