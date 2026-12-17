@@ -7,6 +7,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -1031,10 +1032,34 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 	return doc, nil
 }
 
+func isValidXML10Rune(r rune) bool {
+	return r == 0x09 || r == 0x0A || r == 0x0D ||
+		(r >= 0x20 && r <= 0xD7FF) ||
+		(r >= 0xE000 && r <= 0xFFFD) ||
+		(r >= 0x10000 && r <= 0x10FFFF)
+}
+
+func xmlDecodedUTF8Len(s string) int {
+	n := 0
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if (r == utf8.RuneError && size == 1) || !isValidXML10Rune(r) {
+			n += 3 // xml.EscapeText substitutes U+FFFD
+		} else {
+			n += size
+		}
+		i += size
+	}
+	return n
+}
+
 // FormatXMLDocument serializes a Document into deterministic LEDES XML 2.0 or 2.1.
 func FormatXMLDocument(doc *Document, target Dialect) ([]byte, error) {
 	if doc == nil {
 		return nil, ErrUnknownDialect
+	}
+	if len(doc.Invoices) == 0 {
+		return nil, fmt.Errorf("%w: no invoices to format", ErrTruncatedRow)
 	}
 	rootTag := "ledesxmlebilling2.1"
 	ns := "http://www.ledes.org/ledes21.xsd"
@@ -1048,6 +1073,25 @@ func FormatXMLDocument(doc *Document, target Dialect) ([]byte, error) {
 	var buf bytes.Buffer
 	buf.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
 	buf.WriteString(`<` + rootTag + ` xmlns="` + ns + `" version="` + ver + `">` + "\n")
+
+	var writeErr error
+	writeTag := func(indent, tag, val string) {
+		if writeErr != nil || val == "" {
+			return
+		}
+		if len(val)*3 > MaxXMLTokenSize && xmlDecodedUTF8Len(val) > MaxXMLTokenSize {
+			writeErr = fmt.Errorf("%w: element <%s> text exceeds %d bytes", ErrPayloadTooLarge, tag, MaxXMLTokenSize)
+			return
+		}
+		buf.WriteString(indent)
+		buf.WriteByte('<')
+		buf.WriteString(tag)
+		buf.WriteByte('>')
+		_ = xml.EscapeText(&buf, []byte(val))
+		buf.WriteString("</")
+		buf.WriteString(tag)
+		buf.WriteString(">\n")
+	}
 
 	for _, inv := range doc.Invoices {
 		ms := inv.MinorScale
@@ -1084,20 +1128,6 @@ func FormatXMLDocument(doc *Document, target Dialect) ([]byte, error) {
 		invTot := inv.ReportedTotalMinor
 		if invTot == 0 && inv.ReportedTotalRaw == "" && len(inv.LineItems) > 0 {
 			invTot = invNet + invTax
-		}
-
-		writeTag := func(indent, tag, val string) {
-			if val == "" {
-				return
-			}
-			buf.WriteString(indent)
-			buf.WriteByte('<')
-			buf.WriteString(tag)
-			buf.WriteByte('>')
-			_ = xml.EscapeText(&buf, []byte(val))
-			buf.WriteString("</")
-			buf.WriteString(tag)
-			buf.WriteString(">\n")
 		}
 
 		buf.WriteString("  <firm>\n")
@@ -1137,30 +1167,79 @@ func FormatXMLDocument(doc *Document, target Dialect) ([]byte, error) {
 				writeTag("          ", "regulatory_statement", rs)
 			}
 			for _, eh := range inv.ExtendHeaders {
-				buf.WriteString("          <extend_header")
-				if eh.Vendor != "" {
-					buf.WriteString(` vendor="`)
-					_ = xml.EscapeText(&buf, []byte(eh.Vendor))
-					buf.WriteByte('"')
+				if writeErr != nil {
+					break
 				}
-				if eh.App != "" {
-					buf.WriteString(` app="`)
-					_ = xml.EscapeText(&buf, []byte(eh.App))
-					buf.WriteByte('"')
+				attrWorstCase := 0
+				for _, ap := range []struct {
+					key string
+					val string
+				}{
+					{"vendor", eh.Vendor},
+					{"app", eh.App},
+					{"sequence", eh.Sequence},
+					{"name", eh.Name},
+				} {
+					if ap.val != "" {
+						attrWorstCase += len(ap.key) + len(ap.val)*3
+					}
 				}
-				if eh.Sequence != "" {
-					buf.WriteString(` sequence="`)
-					_ = xml.EscapeText(&buf, []byte(eh.Sequence))
-					buf.WriteByte('"')
+				attrsFit := attrWorstCase <= MaxXMLAttrBytes
+				if !attrsFit {
+					attrExact := 0
+					for _, ap := range []struct {
+						key string
+						val string
+					}{
+						{"vendor", eh.Vendor},
+						{"app", eh.App},
+						{"sequence", eh.Sequence},
+						{"name", eh.Name},
+					} {
+						if ap.val != "" {
+							attrExact += len(ap.key) + xmlDecodedUTF8Len(ap.val)
+						}
+					}
+					attrsFit = attrExact <= MaxXMLAttrBytes
 				}
-				if eh.Name != "" {
-					buf.WriteString(` name="`)
-					_ = xml.EscapeText(&buf, []byte(eh.Name))
-					buf.WriteByte('"')
+				if attrsFit {
+					if len(eh.Value)*3 > MaxXMLTokenSize && xmlDecodedUTF8Len(eh.Value) > MaxXMLTokenSize {
+						writeErr = fmt.Errorf("%w: element <extend_header> text exceeds %d bytes", ErrPayloadTooLarge, MaxXMLTokenSize)
+						break
+					}
+					buf.WriteString("          <extend_header")
+					if eh.Vendor != "" {
+						buf.WriteString(` vendor="`)
+						_ = xml.EscapeText(&buf, []byte(eh.Vendor))
+						buf.WriteByte('"')
+					}
+					if eh.App != "" {
+						buf.WriteString(` app="`)
+						_ = xml.EscapeText(&buf, []byte(eh.App))
+						buf.WriteByte('"')
+					}
+					if eh.Sequence != "" {
+						buf.WriteString(` sequence="`)
+						_ = xml.EscapeText(&buf, []byte(eh.Sequence))
+						buf.WriteByte('"')
+					}
+					if eh.Name != "" {
+						buf.WriteString(` name="`)
+						_ = xml.EscapeText(&buf, []byte(eh.Name))
+						buf.WriteByte('"')
+					}
+					buf.WriteByte('>')
+					_ = xml.EscapeText(&buf, []byte(eh.Value))
+					buf.WriteString("</extend_header>\n")
+				} else {
+					buf.WriteString("          <extend_header>\n")
+					writeTag("            ", "vendor", eh.Vendor)
+					writeTag("            ", "app", eh.App)
+					writeTag("            ", "sequence", eh.Sequence)
+					writeTag("            ", "name", eh.Name)
+					writeTag("            ", "value", eh.Value)
+					buf.WriteString("          </extend_header>\n")
 				}
-				buf.WriteByte('>')
-				_ = xml.EscapeText(&buf, []byte(eh.Value))
-				buf.WriteString("</extend_header>\n")
 			}
 		}
 		buf.WriteString("        </invoice_info>\n")
@@ -1228,6 +1307,9 @@ func FormatXMLDocument(doc *Document, target Dialect) ([]byte, error) {
 				}
 				buf.WriteString("          <" + tag)
 				if li.Type != "" {
+					if len("type")+len(li.Type)*3 > MaxXMLAttrBytes && len("type")+xmlDecodedUTF8Len(li.Type) > MaxXMLAttrBytes {
+						return nil, fmt.Errorf("%w: element <%s> attribute bytes exceed %d", ErrPayloadTooLarge, tag, MaxXMLAttrBytes)
+					}
 					buf.WriteString(` type="`)
 					_ = xml.EscapeText(&buf, []byte(li.Type))
 					buf.WriteByte('"')
@@ -1285,8 +1367,14 @@ func FormatXMLDocument(doc *Document, target Dialect) ([]byte, error) {
 		buf.WriteString("      </invoice>\n")
 		buf.WriteString("    </client>\n")
 		buf.WriteString("  </firm>\n")
+		if writeErr != nil {
+			return nil, writeErr
+		}
 	}
 
+	if writeErr != nil {
+		return nil, writeErr
+	}
 	buf.WriteString("</" + rootTag + ">\n")
 	return buf.Bytes(), nil
 }

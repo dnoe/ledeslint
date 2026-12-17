@@ -916,11 +916,14 @@ func FormatPipeDocument(doc *Document, target Dialect) ([]byte, error) {
 	default:
 		return nil, fmt.Errorf("unsupported pipe target dialect %q", target)
 	}
+	if len(doc.Invoices) == 0 {
+		return nil, fmt.Errorf("%w: no invoices to format", ErrTruncatedRow)
+	}
 
 	needsSanitize := func(s string) bool {
 		for i := 0; i < len(s); i++ {
 			b := s[i]
-			if b == '|' || b == '\r' || b == '\n' || (b == '[' && i+1 < len(s) && s[i+1] == ']') {
+			if b == 0 || b == '|' || b == '\r' || b == '\n' || (b == '[' && i+1 < len(s) && s[i+1] == ']') {
 				return true
 			}
 			if target == Dialect1998B && b >= 0x80 {
@@ -936,10 +939,13 @@ func FormatPipeDocument(doc *Document, target Dialect) ([]byte, error) {
 			buf.WriteString(trimmed)
 			return
 		}
+		trimmed = strings.ReplaceAll(trimmed, "\x00", "")
 		trimmed = strings.ReplaceAll(trimmed, "|", " ")
 		trimmed = strings.ReplaceAll(trimmed, "\r", " ")
 		trimmed = strings.ReplaceAll(trimmed, "\n", " ")
-		trimmed = strings.ReplaceAll(trimmed, "[]", "")
+		for strings.Contains(trimmed, "[]") {
+			trimmed = strings.ReplaceAll(trimmed, "[]", "")
+		}
 		if target == Dialect1998B {
 			cleaned, _, _, _ := ScanAndRepairEncoding([]byte(trimmed), true)
 			trimmed = string(cleaned)
@@ -950,6 +956,9 @@ func FormatPipeDocument(doc *Document, target Dialect) ([]byte, error) {
 	totalLinesEstimate := 0
 	for _, inv := range doc.Invoices {
 		totalLinesEstimate += len(inv.LineItems)
+	}
+	if totalLinesEstimate == 0 {
+		return nil, fmt.Errorf("%w: pipe-delimited LEDES requires at least one line item", ErrTruncatedRow)
 	}
 	var buf bytes.Buffer
 	buf.Grow(len(ver) + len(hdrs)*18 + totalLinesEstimate*200)

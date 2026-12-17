@@ -1,6 +1,7 @@
 package frame
 
 import (
+	"bytes"
 	"errors"
 	"strings"
 	"testing"
@@ -449,5 +450,194 @@ func TestXML21RootOrderMultiTaxInvAdjAndSanitize(t *testing.T) {
 	_, perr := ParseScaledE4("SECRET_CONFIDENTIAL_NARRATIVE_TEXT_SHOULD_NOT_LEAK")
 	if perr == nil || strings.Contains(perr.Error(), "SHOULD_NOT_LEAK") {
 		t.Fatalf("ParseScaledE4 leaked long input: %v", perr)
+	}
+}
+
+func TestFormatRejectsEmptyAndPreservesRoundTripBounds(t *testing.T) {
+	allDialects := []Dialect{Dialect1998B, Dialect98BI, Dialect98BIV2, DialectXML20, DialectXML21}
+	pipeDialects := []Dialect{Dialect1998B, Dialect98BI, Dialect98BIV2}
+
+	// 1. Document with zero invoices must fail with ErrTruncatedRow across all dialects.
+	emptyDoc := &Document{Dialect: Dialect1998B}
+	for _, target := range allDialects {
+		if out, err := Format(emptyDoc, target); !errors.Is(err, ErrTruncatedRow) {
+			t.Fatalf("Format(emptyDoc, %s): got (%q, %v), want ErrTruncatedRow", target, string(out), err)
+		}
+	}
+
+	// 2. Pipe document with header + truncated row (0 parsed invoices, >=1 diagnostic) must fail Format with ErrTruncatedRow.
+	hdrOnlyWithTruncRow := "LEDES1998B[]\n" + strings.Join(Headers1998B, "|") + "[]\ntruncated_without_brackets\n"
+	parsedTrunc, err := Parse([]byte(hdrOnlyWithTruncRow), ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse(hdrOnlyWithTruncRow): %v", err)
+	}
+	if len(parsedTrunc.Invoices) != 0 || len(parsedTrunc.Diagnostics) == 0 {
+		t.Fatalf("expected 0 invoices + diagnostics, got %d invoices, %d diags", len(parsedTrunc.Invoices), len(parsedTrunc.Diagnostics))
+	}
+	for _, target := range allDialects {
+		if out, ferr := Format(parsedTrunc, target); !errors.Is(ferr, ErrTruncatedRow) {
+			t.Fatalf("Format(parsedTrunc, %s): got (%q, %v), want ErrTruncatedRow", target, string(out), ferr)
+		}
+	}
+
+	// 3. XML invoice with 0 line items: formats/re-parses in XML dialects, rejects pipe dialects with ErrTruncatedRow.
+	xmlZeroLines := []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<ledesxmlebilling2.1 xmlns="http://www.ledes.org/ledes21.xsd" version="2.1">
+  <firm><lf_id>LF-1</lf_id><client><cl_id>CL-1</cl_id><matter><lf_matter_id>M-1</lf_matter_id>
+    <invoice>
+      <invoice_info>
+        <inv_id>INV-ZERO</inv_id>
+        <inv_date>2026-11-30</inv_date>
+        <inv_total_net_due>0.00</inv_total_net_due>
+      </invoice_info>
+    </invoice>
+  </matter></client></firm>
+</ledesxmlebilling2.1>`)
+	zeroLineDoc, err := Parse(xmlZeroLines, ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse(xmlZeroLines): %v", err)
+	}
+	for _, target := range pipeDialects {
+		if out, ferr := Format(zeroLineDoc, target); !errors.Is(ferr, ErrTruncatedRow) {
+			t.Fatalf("Format(zeroLineDoc, %s): got (%q, %v), want ErrTruncatedRow", target, string(out), ferr)
+		}
+	}
+	for _, target := range []Dialect{DialectXML20, DialectXML21} {
+		outXML, ferr := Format(zeroLineDoc, target)
+		if ferr != nil {
+			t.Fatalf("Format(zeroLineDoc, %s): %v", target, ferr)
+		}
+		if reDoc, rerr := Parse(outXML, ParseOptions{}); rerr != nil || len(reDoc.Invoices) != 1 {
+			t.Fatalf("re-parse(zeroLineDoc, %s) failed: doc=%v err=%v", target, reDoc, rerr)
+		}
+	}
+
+	// 4. FormatPipeDocument strips NUL bytes and nested "[[]]" so formatted output always re-parses cleanly.
+	pipeSanDoc := &Document{
+		Dialect: Dialect1998B,
+		Invoices: []Invoice{{
+			InvoiceNumber:      "INV\x00-[[]]-1",
+			InvoiceDate:        "2026-11-30",
+			BillingStartDate:   "2026-11-01",
+			BillingEndDate:     "2026-11-30",
+			Currency:           "USD",
+			MinorScale:         2,
+			ClientID:           "CL-1",
+			LawFirmID:          "LF-1",
+			LawFirmMatterID:    "M-1",
+			ReportedTotalMinor: 50000,
+			ComputedNetMinor:   50000,
+			LineItems: []LineItem{{
+				LineNumber:         1,
+				Type:               "F",
+				Date:               "2026-11-15",
+				UnitsE4:            10000,
+				RateE4:             5000000,
+				ReportedTotalMinor: 50000,
+				ComputedTotalMinor: 50000,
+				TimekeeperID:       "TK-1",
+				TimekeeperClass:    "PT",
+				TaskCode:           "L310",
+				ActivityCode:       "A103",
+				Description:        "Work\x00 [[]] done",
+			}},
+		}},
+	}
+	sanOut, err := Format(pipeSanDoc, Dialect1998B)
+	if err != nil {
+		t.Fatalf("Format(pipeSanDoc): %v", err)
+	}
+	if bytes.IndexByte(sanOut, 0) >= 0 {
+		t.Fatalf("FormatPipeDocument left NUL byte in output")
+	}
+	if reSan, rerr := Parse(sanOut, ParseOptions{}); rerr != nil || len(reSan.Invoices) != 1 || strings.Contains(reSan.Invoices[0].LineItems[0].Description, "[]") {
+		t.Fatalf("re-parse sanitized pipe failed: err=%v out=%q", rerr, string(sanOut))
+	}
+
+	// 5. FormatXMLDocument guards oversized attributes/text and falls back to child elements for oversized extend_header attributes.
+	oversizedTypeDoc := &Document{
+		Dialect: DialectXML21,
+		Invoices: []Invoice{{
+			InvoiceNumber:      "INV-BIG-ATTR",
+			InvoiceDate:        "2026-11-30",
+			ClientID:           "CL-1",
+			LawFirmID:          "LF-1",
+			LawFirmMatterID:    "M-1",
+			ReportedTotalMinor: 10000,
+			ComputedNetMinor:   10000,
+			LineItems: []LineItem{{
+				LineNumber:         1,
+				Type:               strings.Repeat("F", MaxXMLAttrBytes+1),
+				Date:               "2026-11-15",
+				ReportedTotalMinor: 10000,
+				Description:        "Work",
+			}},
+		}},
+	}
+	if _, err := Format(oversizedTypeDoc, DialectXML21); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("expected ErrPayloadTooLarge for oversized li.Type attribute, got %v", err)
+	}
+
+	bigExtVal := strings.Repeat("V", MaxXMLAttrBytes+100)
+	bigExtDoc := &Document{
+		Dialect: DialectXML21,
+		Invoices: []Invoice{{
+			InvoiceNumber:      "INV-EXT",
+			InvoiceDate:        "2026-11-30",
+			ClientID:           "CL-1",
+			LawFirmID:          "LF-1",
+			LawFirmMatterID:    "M-1",
+			ReportedTotalMinor: 10000,
+			ComputedNetMinor:   10000,
+			ExtendHeaders: []ExtendHeader{{
+				Vendor:   "ACME",
+				App:      "BILLING",
+				Sequence: "1",
+				Name:     bigExtVal,
+				Value:    "ok",
+			}},
+			LineItems: []LineItem{{
+				LineNumber:         1,
+				Type:               "F",
+				Date:               "2026-11-15",
+				ReportedTotalMinor: 10000,
+				Description:        "Work",
+			}},
+		}},
+	}
+	extOut, err := Format(bigExtDoc, DialectXML21)
+	if err != nil {
+		t.Fatalf("Format(bigExtDoc): %v", err)
+	}
+	reExt, err := Parse(extOut, ParseOptions{})
+	if err != nil {
+		t.Fatalf("re-parse(bigExtDoc) failed: %v", err)
+	}
+	if len(reExt.Invoices[0].ExtendHeaders) != 1 || reExt.Invoices[0].ExtendHeaders[0].Name != bigExtVal || reExt.Invoices[0].ExtendHeaders[0].Value != "ok" {
+		t.Fatalf("extend_header child fallback round-trip mismatch: %+v", reExt.Invoices[0].ExtendHeaders)
+	}
+
+	oversizedTextDoc := &Document{
+		Dialect: DialectXML21,
+		Invoices: []Invoice{{
+			InvoiceNumber:      "INV-BIG-TXT",
+			InvoiceDate:        "2026-11-30",
+			ClientID:           "CL-1",
+			LawFirmID:          "LF-1",
+			LawFirmMatterID:    "M-1",
+			ReportedTotalMinor: 10000,
+			ComputedNetMinor:   10000,
+			LineItems: []LineItem{{
+				LineNumber:         1,
+				Type:               "F",
+				Date:               "2026-11-15",
+				ReportedTotalMinor: 10000,
+				// Invalid UTF-8 bytes expand 1->3 bytes (U+FFFD) inside xml.EscapeText
+				Description: strings.Repeat("\xff", MaxXMLTokenSize/2),
+			}},
+		}},
+	}
+	if _, err := Format(oversizedTextDoc, DialectXML21); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("expected ErrPayloadTooLarge for U+FFFD-expanded text > MaxXMLTokenSize, got %v", err)
 	}
 }
