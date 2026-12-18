@@ -90,7 +90,7 @@ func ValidateLineCodesWithTimekeeper(adjType, taskCode, activityCode, expenseCod
 					Field:    "LINE_ITEM_TASK_CODE",
 					Message:  "fee line ('F') missing required UTBMS task code (L/C/P/B/IP/PA/TR)",
 				})
-			} else if !IsTaskCode(task) {
+			} else if !IsTaskCode(task) && !strings.HasPrefix(task, "E") {
 				issues = append(issues, CodeIssue{
 					Severity: "error",
 					Code:     "ERR_UTBMS_TYPE_MISMATCH",
@@ -114,7 +114,7 @@ func ValidateLineCodesWithTimekeeper(adjType, taskCode, activityCode, expenseCod
 				})
 			}
 		} else {
-			if task != "" && !IsTaskCode(task) {
+			if task != "" && !IsTaskCode(task) && !strings.HasPrefix(task, "E") {
 				issues = append(issues, CodeIssue{
 					Severity: "error",
 					Code:     "ERR_UTBMS_TYPE_MISMATCH",
@@ -220,12 +220,20 @@ func ValidateLineCodesWithTimekeeper(adjType, taskCode, activityCode, expenseCod
 			}
 		}
 		if adj == "IE" {
-			if task != "" || act != "" {
+			if task != "" {
 				issues = append(issues, CodeIssue{
 					Severity: "error",
 					Code:     "ERR_UTBMS_TYPE_MISMATCH",
 					Field:    "LINE_ITEM_TASK_CODE",
-					Message:  "invoice expense adjustment ('IE') must not carry task or activity codes",
+					Message:  fmt.Sprintf("invoice expense adjustment ('IE') must not carry task code %.24q", truncVal(task)),
+				})
+			}
+			if act != "" {
+				issues = append(issues, CodeIssue{
+					Severity: "error",
+					Code:     "ERR_UTBMS_TYPE_MISMATCH",
+					Field:    "LINE_ITEM_ACTIVITY_CODE",
+					Message:  fmt.Sprintf("invoice expense adjustment ('IE') must not carry activity code %.24q", truncVal(act)),
 				})
 			}
 			if exp != "" && !IsExpenseCode(exp) {

@@ -34,7 +34,7 @@ func FuzzRedactLEDES(f *testing.F) {
 		}
 		origDoc, origErr := frame.Parse(raw, frame.ParseOptions{})
 		if err1 == nil {
-			if string(out1) != string(out2) {
+			if salt != "" && string(out1) != string(out2) {
 				t.Fatalf("Redact output non-deterministic")
 			}
 			if origErr == nil && len(origDoc.Invoices) > 0 {

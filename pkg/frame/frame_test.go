@@ -641,3 +641,214 @@ func TestFormatRejectsEmptyAndPreservesRoundTripBounds(t *testing.T) {
 		t.Fatalf("expected ErrPayloadTooLarge for U+FFFD-expanded text > MaxXMLTokenSize, got %v", err)
 	}
 }
+
+func TestDecimalPrecisionCurrencyAndTaxValidation(t *testing.T) {
+	// ParseScaledE4 rejects non-zero digits past 4 fractional places, allows trailing zeros.
+	if _, err := ParseScaledE4("1.23456"); err == nil {
+		t.Fatalf("expected ParseScaledE4 to reject 5th non-zero fractional digit")
+	}
+	if v, err := ParseScaledE4("1.234500"); err != nil || v != 12345 {
+		t.Fatalf("expected ParseScaledE4(1.234500)=12345, got %d err=%v", v, err)
+	}
+
+	// 10-decimal tax rate precision: $1,000,000.00 * 0.0887525 = $88,752.50 (8875250 cents)
+	r10, err := ParseScaledE10("0.0887525")
+	if err != nil || r10 != 887525000 {
+		t.Fatalf("ParseScaledE10(0.0887525) = %d err=%v", r10, err)
+	}
+	taxCents, ok := CalcTaxMinorE10Checked(100_000_000, r10, RoundingHalfUp)
+	if !ok || taxCents != 8_875_250 {
+		t.Fatalf("CalcTaxMinorE10Checked = %d (%v), want 8875250", taxCents, ok)
+	}
+
+	// ISO 4217 currency validation in both pipe and XML.
+	badCurPipe := "LEDES98BI V2[]\n" + strings.Join(Headers98BIV2, "|") + "[]\n" +
+		"20261130|INV-1|CL-1|M-1|100.00|20261101|20261130|Work|1|F|1.0000|0.00|100.00|20261115|L310||A103|TK-1|Desc.|LF-1|100.0000|N|PT|CM-1||||0.00|100.00|ZZZ||||||||||||||||||0.000000|0.00||0.00|ZZZ[]\n"
+	badDoc, err := Parse([]byte(badCurPipe), ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse badCurPipe: %v", err)
+	}
+	curErrs := 0
+	for _, d := range badDoc.Diagnostics {
+		if d.Code == "ERR_INVALID_CURRENCY" {
+			curErrs++
+		}
+	}
+	if curErrs != 2 {
+		t.Fatalf("expected 2 ERR_INVALID_CURRENCY diagnostics (INVOICE_CURRENCY + INVOICE_TAX_CURRENCY), got %d: %+v", curErrs, badDoc.Diagnostics)
+	}
+
+	// ValidateMath rejects non-zero tax at 0% rate and sub-tax sum mismatches.
+	zeroRateTaxDoc := &Document{
+		Dialect: Dialect98BIV2,
+		Invoices: []Invoice{{
+			InvoiceNumber: "INV-ZTAX",
+			Currency:      "USD",
+			MinorScale:    2,
+			LineItems: []LineItem{{
+				LineNumber:         1,
+				Type:               "F",
+				UnitsE4:            10000,
+				RateE4:             1000000,
+				ReportedTotalMinor: 11000,
+				TaxInclusive:       true,
+				TaxRateE6:          0,
+				TaxTotalMinor:      1000,
+			}},
+		}},
+	}
+	diags := ValidateMath(zeroRateTaxDoc, RoundingHalfUp)
+	foundZeroRateErr := false
+	for _, d := range diags {
+		if d.Code == "ERR_LINE_TAX_MISMATCH" {
+			foundZeroRateErr = true
+		}
+	}
+	if !foundZeroRateErr {
+		t.Fatalf("expected ERR_LINE_TAX_MISMATCH for non-zero tax at 0%% rate, got %+v", diags)
+	}
+}
+
+func TestXMLFeaturesDiscountAddressesExtendDataCharsetCompoundTaxAnd22(t *testing.T) {
+	// Test <discount>, <lf_address>/<cl_address>, <extend_data>, ISO-8859-1 prolog, <tax_on_tax>, header+line tax dedup, and XML 2.2.
+	isoXML := "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>\n" +
+		"<ledesxmlebilling2.1 xmlns=\"http://www.ledes.org/ledes21.xsd\" version=\"2.1\">\n" +
+		"  <firm><lf_id>LF-1</lf_id><lf_address><address_1>100 Main St</address_1><city>Munich</city><state_province>BY</state_province><zip_postal_code>80331</zip_postal_code><country>DE</country></lf_address>\n" +
+		"    <client><cl_id>CL-1</cl_id><cl_address><address_1>200 Elm</address_1><city>Toronto</city><state_province>ON</state_province><zip_postal_code>M5V</zip_postal_code><country>CA</country></cl_address>\n" +
+		"      <invoice>\n" +
+		"        <invoice_info>\n" +
+		"          <inv_id>INV-XML-FEAT</inv_id><inv_date>2026-11-30</inv_date><inv_start_date>2026-11-01</inv_start_date><inv_end_date>2026-11-30</inv_end_date>\n" +
+		"          <inv_currency>CAD</inv_currency><inv_net_total>900.00</inv_net_total><inv_tax_total>134.78</inv_tax_total><inv_total_net_due>1034.78</inv_total_net_due>\n" +
+		"          <extend_header vendor=\"ACME\" app=\"EBILL\" sequence=\"1\"><extend_data><ext_name>matter_ref</ext_name><ext_value>REF-99</ext_value></extend_data></extend_header>\n" +
+		"        </invoice_info>\n" +
+		"        <tax><tx_amt>134.78</tx_amt></tax>\n" +
+		"        <matter><lf_matter_id>M-1</lf_matter_id>\n" +
+		"          <fee type=\"F\">\n" +
+		"            <line_item_number>1</line_item_number><charge_date>2026-11-15</charge_date><tk_id>TK-1</tk_id><tk_level>PT</tk_level>\n" +
+		"            <charge_desc>Review M\xfcller contract.</charge_desc><units>1.0000</units><rate>1000.0000</rate><discount>-100.00</discount><total_amount>900.00</total_amount>\n" +
+		"            <tax><tx_rate>0.050000</tx_rate><tx_amt>45.00</tx_amt><tx_type>GST</tx_type></tax>\n" +
+		"            <tax><tx_rate>0.095000</tx_rate><tx_amt>89.78</tx_amt><tx_type>QST</tx_type><tax_on_tax>Y</tax_on_tax></tax>\n" +
+		"          </fee>\n" +
+		"        </matter>\n" +
+		"      </invoice></client></firm></ledesxmlebilling2.1>"
+	doc, err := Parse([]byte(isoXML), ParseOptions{RepairMojibake: true})
+	if err != nil {
+		t.Fatalf("Parse isoXML: %v", err)
+	}
+	inv := doc.Invoices[0]
+	if inv.LawFirmState != "BY" || inv.LawFirmPostcode != "80331" || inv.ClientState != "ON" || inv.ClientPostcode != "M5V" {
+		t.Fatalf("lf_address/cl_address lost: firm=%+v client=%+v", inv.LawFirmState, inv.ClientState)
+	}
+	if len(inv.ExtendHeaders) != 1 || inv.ExtendHeaders[0].Name != "matter_ref" || inv.ExtendHeaders[0].Value != "REF-99" {
+		t.Fatalf("extend_data lost: %+v", inv.ExtendHeaders)
+	}
+	if inv.ComputedTaxMinor != 13478 {
+		t.Fatalf("expected deduplicated ComputedTaxMinor=13478 (not double-counted), got %d", inv.ComputedTaxMinor)
+	}
+	if inv.LineItems[0].AdjustmentMinor != -10000 || !strings.Contains(inv.LineItems[0].Description, "Müller") {
+		t.Fatalf("<discount> or ISO-8859-1 repair lost: %+v", inv.LineItems[0])
+	}
+	if diags := ValidateMath(doc, RoundingHalfUp); len(diags) != 0 {
+		t.Fatalf("ValidateMath failed on compound QST + <discount>: %+v", diags)
+	}
+
+	// XML 2.2 detection & formatting.
+	xml22 := `<?xml version="1.0" encoding="UTF-8"?><ledesxm version="2.2"><firm><lf_id>LF-1</lf_id><client><cl_id>CL-1</cl_id><matter><lf_matter_id>M-1</lf_matter_id><invoice><invoice_info><inv_id>I22</inv_id><inv_date>2026-11-30</inv_date><inv_start_date>2026-11-01</inv_start_date><inv_end_date>2026-11-30</inv_end_date><inv_currency>USD</inv_currency><inv_net_total>100.00</inv_net_total><inv_tax_total>0.00</inv_tax_total><inv_total_net_due>100.00</inv_total_net_due></invoice_info><fee type="F"><line_item_number>1</line_item_number><charge_date>2026-11-15</charge_date><tk_id>TK-1</tk_id><tk_level>PT</tk_level><charge_desc>Work.</charge_desc><units>1.0000</units><rate>100.0000</rate><total_amount>100.00</total_amount></fee></invoice></matter></client></firm></ledesxm>`
+	d22, err := Parse([]byte(xml22), ParseOptions{})
+	if err != nil || d22.Dialect != DialectXML22 {
+		t.Fatalf("expected DialectXML22, got dialect=%s err=%v", d22.Dialect, err)
+	}
+	out22, err := Format(d22, DialectXML22)
+	if err != nil || !strings.Contains(string(out22), "<ledesxmlebilling2.2") {
+		t.Fatalf("Format DialectXML22 failed: err=%v out=%s", err, string(out22))
+	}
+
+	// Fixed-fee XML -> 1998B synthesizes 1.0000 units and rate=base_amount.
+	fixedXML := `<?xml version="1.0" encoding="UTF-8"?><ledesxmlebilling2.1 xmlns="http://www.ledes.org/ledes21.xsd" version="2.1"><firm><lf_id>LF-1</lf_id><client><cl_id>CL-1</cl_id><matter><lf_matter_id>M-1</lf_matter_id><invoice><invoice_info><inv_id>I-FIX</inv_id><inv_date>2026-11-30</inv_date><inv_start_date>2026-11-01</inv_start_date><inv_end_date>2026-11-30</inv_end_date><inv_currency>USD</inv_currency><inv_net_total>500.00</inv_net_total><inv_tax_total>0.00</inv_tax_total><inv_total_net_due>500.00</inv_total_net_due></invoice_info><fee type="F"><line_item_number>1</line_item_number><charge_date>2026-11-15</charge_date><charge_type>F</charge_type><tk_id>TK-1</tk_id><tk_level>PT</tk_level><task_code>L110</task_code><activity_code>A101</activity_code><charge_desc>Fixed fee.</charge_desc><base_amount>500.00</base_amount><total_amount>500.00</total_amount></fee></invoice></matter></client></firm></ledesxmlebilling2.1>`
+	fixDoc, err := Parse([]byte(fixedXML), ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse fixedXML: %v", err)
+	}
+	pipeFixed, err := Format(fixDoc, Dialect1998B)
+	if err != nil {
+		t.Fatalf("Format fixedXML -> 1998B: %v", err)
+	}
+	reFixed, err := Parse(pipeFixed, ParseOptions{})
+	if err != nil {
+		t.Fatalf("re-parse pipeFixed: %v\n%s", err, string(pipeFixed))
+	}
+	if diags := ValidateMath(reFixed, RoundingHalfUp); len(diags) != 0 {
+		t.Fatalf("fixed-fee 1998B failed ValidateMath: %+v\n%s", diags, string(pipeFixed))
+	}
+
+	// Negative rate normalizes to non-negative <rate> in XML.
+	negDoc := &Document{
+		Dialect: DialectXML21,
+		Invoices: []Invoice{{
+			InvoiceNumber: "I-NEG", InvoiceDate: "2026-11-30", ClientID: "CL-1", LawFirmID: "LF-1", LawFirmMatterID: "M-1",
+			ReportedTotalMinor: -50000, ComputedNetMinor: -50000,
+			LineItems: []LineItem{{
+				LineNumber: 1, Type: "F", Date: "2026-11-15", TimekeeperID: "TK-1", TimekeeperClass: "PT",
+				UnitsE4: 10000, RateE4: -5000000, ReportedTotalMinor: -50000,
+			}},
+		}},
+	}
+	negOut, err := Format(negDoc, DialectXML21)
+	if err != nil {
+		t.Fatalf("Format negDoc: %v", err)
+	}
+	if !strings.Contains(string(negOut), "<units>-1.0000</units>") || !strings.Contains(string(negOut), "<rate>500.0000</rate>") || !strings.Contains(string(negOut), "<charge_desc>N/A</charge_desc>") {
+		t.Fatalf("expected non-negative <rate> and required <charge_desc>, got:\n%s", string(negOut))
+	}
+}
+
+func TestPipe98BIV2ASCIITranslitMultilineAndStrayPipes(t *testing.T) {
+	// Formatting UTF-8 (including ¶, £, Œ) to 98BI V2 must emit clean ASCII that re-parses with 0 diagnostics.
+	utf8XML := `<?xml version="1.0" encoding="UTF-8"?><ledesxmlebilling2.1 xmlns="http://www.ledes.org/ledes21.xsd" version="2.1"><firm><lf_id>LF-1</lf_id><lf_name>Müller LLP</lf_name><client><cl_id>CL-1</cl_id><matter><lf_matter_id>M-1</lf_matter_id><invoice><invoice_info><inv_id>I-U8</inv_id><inv_date>2026-11-30</inv_date><inv_start_date>2026-11-01</inv_start_date><inv_end_date>2026-11-30</inv_end_date><inv_currency>GBP</inv_currency><inv_net_total>100.00</inv_net_total><inv_tax_total>0.00</inv_tax_total><inv_total_net_due>100.00</inv_total_net_due></invoice_info><fee type="F"><line_item_number>1</line_item_number><charge_date>2026-11-15</charge_date><tk_id>TK-1</tk_id><tk_level>PT</tk_level><charge_desc>Review ¶ 14 and Œuvres £100.</charge_desc><units>1.0000</units><rate>100.0000</rate><total_amount>100.00</total_amount></fee></invoice></matter></client></firm></ledesxmlebilling2.1>`
+	uDoc, err := Parse([]byte(utf8XML), ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse utf8XML: %v", err)
+	}
+	v2Out, err := Format(uDoc, Dialect98BIV2)
+	if err != nil {
+		t.Fatalf("Format 98BIV2: %v", err)
+	}
+	reV2, err := Parse(v2Out, ParseOptions{})
+	if err != nil {
+		t.Fatalf("re-parse 98BIV2: %v", err)
+	}
+	if len(reV2.Diagnostics) != 0 {
+		t.Fatalf("expected 0 diagnostics on 98BIV2 ASCII-transliterated roundtrip, got %+v\n%s", reV2.Diagnostics, string(v2Out))
+	}
+	desc := reV2.Invoices[0].LineItems[0].Description
+	if !strings.Contains(desc, "Para.") || !strings.Contains(desc, "OEuvres") || !strings.Contains(desc, "GBP") {
+		t.Fatalf("expected Para./OEuvres/GBP transliteration, got %q", desc)
+	}
+
+	// Stray pipe outside col 19 (e.g. in INVOICE_DESCRIPTION col 8) must fail anchoring rather than shifting columns.
+	hdr := strings.Join(Headers1998B, "|") + "[]"
+	badCol8 := "LEDES1998B[]\n" + hdr + "\n" +
+		"20261130|INV-1|CL-1|M-1|100.00|20261101|20261130|Inv|Desc|1|F|1.0000|0.00|100.00|20261115|L310||A103|TK-1|Clean desc|LF-1|100.0000|N|PT|CM-1[]\n"
+	col8Doc, err := Parse([]byte(badCol8), ParseOptions{RepairPipes: true})
+	if err != nil {
+		t.Fatalf("Parse badCol8: %v", err)
+	}
+	if len(col8Doc.Invoices) != 0 || len(col8Doc.Diagnostics) == 0 || col8Doc.Diagnostics[0].Code != "ERR_ROW_TOO_MANY_COLUMNS" {
+		t.Fatalf("expected ERR_ROW_TOO_MANY_COLUMNS for stray pipe in col 8, got invoices=%d diags=%+v", len(col8Doc.Invoices), col8Doc.Diagnostics)
+	}
+}
+
+func TestIsBlockBilledSharedDetector(t *testing.T) {
+	// Semicolon inside parens/entities should NOT trigger block billing.
+	if IsBlockBilled("Draft brief under (15 U.S.C. § 78j; 17 C.F.R. § 240.10b-5) and M&amp;A schedule.", 20000) {
+		t.Fatalf("false positive on semicolon inside parens/HTML entity")
+	}
+	// Bracketed and minute sub-allocations that sum to unitsE4 should pass.
+	if IsBlockBilled("Draft motion [1.5 hrs]; confer with client (30 mins).", 20000) {
+		t.Fatalf("false positive on [1.5 hrs] + (30 mins) = 2.0h")
+	}
+	// Section numbers exceeding unitsE4 should NOT count as valid sub-allocations.
+	if !IsBlockBilled("Review Section (4.2); draft amendment to Section (7.1).", 15000) {
+		t.Fatalf("expected block-billing detection on statutory section numbers")
+	}
+}

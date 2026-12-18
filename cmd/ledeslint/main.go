@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -22,7 +21,7 @@ import (
 )
 
 var (
-	version = "0.1.3"
+	version = "0.1.6"
 	commit  = "dev"
 )
 
@@ -74,10 +73,10 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, `ledeslint — Zero-dependency LEDES 1998B/98BI/XML validator, UTBMS linter, privilege-safe redactor & MCP server
 
 Usage:
-  ledeslint check [--json] [--profile NAME] [--rounding half_up|half_even] [--repair mojibake,pipes] [--strict-utbms] [file]
-  ledeslint fmt [--target 1998b|98bi|98bi_v2|xml20|xml21] [--repair mojibake,pipes] [-o out] [file]
+  ledeslint check [--json] [--profile NAME] [--rounding half_up|half_even] [--repair mojibake,pipes] [--strict-utbms] [file...]
+  ledeslint fmt [--target 1998b|98bi|98bi_v2|xml20|xml21|xml22] [--repair mojibake,pipes] [--force] [-o out] [file]
   ledeslint explain [--json] <query>
-  ledeslint redact [--salt STR] [-o out] [file]
+  ledeslint redact [--salt STR] [--force] [-o out] [file]
   ledeslint parse --api [--profile NAME] [--repair LIST] [--endpoint URL] [--spend-cap USD] [file]
   ledeslint generate --api [--target DIALECT] [--profile NAME] [--endpoint URL] [--spend-cap USD] [file.json]
   ledeslint convert --api [--target DIALECT|--to DIALECT] [--currency CUR] [--tax-rate DEC] [--profile NAME] [--repair LIST] [--endpoint URL] [--spend-cap USD] [-o out] [file]
@@ -89,6 +88,37 @@ Exit codes:
   1  Structural, math, encoding, stray-pipe, UTBMS, or XML DTD error
   2  CLI usage or I/O error
   3  API spend cap reached (429) or invalid/missing API key (401)`)
+}
+
+// permuteFlags reorders flags placed after positional arguments so Go's flag.FlagSet parses them identically.
+func permuteFlags(fs *flag.FlagSet, args []string) []string {
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			pos = append(pos, args[i:]...)
+			break
+		}
+		if len(arg) > 1 && arg[0] == '-' {
+			flags = append(flags, arg)
+			if strings.IndexByte(arg, '=') >= 0 {
+				continue
+			}
+			name := strings.TrimLeft(arg, "-")
+			if fl := fs.Lookup(name); fl != nil {
+				if bf, ok := fl.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+					continue
+				}
+				if i+1 < len(args) {
+					i++
+					flags = append(flags, args[i])
+				}
+			}
+			continue
+		}
+		pos = append(pos, arg)
+	}
+	return append(flags, pos...)
 }
 
 const maxCLIInputBytes = 20 << 20
@@ -123,18 +153,22 @@ func writeOutput(outPath string, data []byte, stdout io.Writer) error {
 	return os.WriteFile(outPath, data, 0o644)
 }
 
-func parseRepairFlags(raw string) (mojibake, pipes bool) {
+func parseRepairFlags(raw string) (mojibake, pipes bool, err error) {
 	for _, tok := range strings.Split(strings.ToLower(raw), ",") {
-		switch strings.TrimSpace(tok) {
+		t := strings.TrimSpace(tok)
+		switch t {
+		case "", "none":
 		case "all":
 			mojibake, pipes = true, true
 		case "mojibake":
 			mojibake = true
 		case "pipes":
 			pipes = true
+		default:
+			return false, false, fmt.Errorf("unknown --repair option %q (expected none, mojibake, pipes, or all)", t)
 		}
 	}
-	return mojibake, pipes
+	return mojibake, pipes, nil
 }
 
 func parseTargetDialect(raw string) (frame.Dialect, error) {
@@ -151,6 +185,8 @@ func parseTargetDialect(raw string) (frame.Dialect, error) {
 		return frame.DialectXML20, nil
 	case "xml21", "xml2.1", "ledes_xml_21":
 		return frame.DialectXML21, nil
+	case "xml22", "xml2.2", "ledes_xml_22":
+		return frame.DialectXML22, nil
 	default:
 		return "", fmt.Errorf("unknown target dialect %q", raw)
 	}
@@ -160,6 +196,8 @@ type checkProfile struct {
 	ID                   string
 	Name                 string
 	RequireUTBMS         bool
+	StrictDatePeriod     bool
+	WarnDatePeriod       bool
 	RequireIFIEZeroUnits bool
 	RequireIFIEOneUnit   bool
 	CheckTenthHours      bool
@@ -181,6 +219,7 @@ func resolveCheckProfile(raw string) (checkProfile, error) {
 			ID:                  "legaltracker",
 			Name:                "Thomson Reuters Legal Tracker",
 			RequireUTBMS:        true,
+			StrictDatePeriod:    true,
 			RequireIFIEOneUnit:  true,
 			CheckTenthHours:     true,
 			CheckBlockBilling:   true,
@@ -192,6 +231,7 @@ func resolveCheckProfile(raw string) (checkProfile, error) {
 			ID:                   "counsellink",
 			Name:                 "LexisNexis CounselLink",
 			RequireUTBMS:         true,
+			StrictDatePeriod:     true,
 			RequireIFIEZeroUnits: true,
 			CheckTenthHours:      true,
 			CheckBlockBilling:    true,
@@ -203,6 +243,7 @@ func resolveCheckProfile(raw string) (checkProfile, error) {
 			ID:                  "tymetrix360",
 			Name:                "Wolters Kluwer TyMetrix 360",
 			RequireUTBMS:        true,
+			WarnDatePeriod:      true,
 			CheckTenthHours:     true,
 			CheckBlockBilling:   true,
 			CheckVagueNarrative: true,
@@ -212,6 +253,7 @@ func resolveCheckProfile(raw string) (checkProfile, error) {
 		return checkProfile{
 			ID:                  "brightflag",
 			Name:                "Brightflag AI OCG Engine",
+			WarnDatePeriod:      true,
 			CheckTenthHours:     true,
 			CheckBlockBilling:   true,
 			CheckVagueNarrative: true,
@@ -234,8 +276,7 @@ func parseRoundingFlag(raw string) (frame.RoundingMode, error) {
 }
 
 var (
-	subAllocTimePattern = regexp.MustCompile(`\(\s*\d+\.\d+(?:\s*(?:hrs?|hours?|h))?\s*\)`)
-	vagueStopPhrases    = map[string]bool{
+	vagueStopPhrases = map[string]bool{
 		"review file":           true,
 		"attention to matter":   true,
 		"trial prep":            true,
@@ -249,24 +290,11 @@ var (
 	}
 )
 
-func isBlockBilledDesc(desc string) bool {
-	parts := strings.Split(desc, ";")
-	nonEmpty := 0
-	withSubAlloc := 0
-	for _, p := range parts {
-		trimmed := strings.TrimSpace(p)
-		if trimmed == "" {
-			continue
-		}
-		nonEmpty++
-		if subAllocTimePattern.MatchString(trimmed) {
-			withSubAlloc++
-		}
+func absInt64(v int64) int64 {
+	if v < 0 {
+		return -v
 	}
-	if nonEmpty < 2 {
-		return false
-	}
-	return withSubAlloc < nonEmpty
+	return v
 }
 
 func isVagueDesc(desc string) bool {
@@ -291,7 +319,12 @@ func checkDocumentWithProfile(raw []byte, opts frame.ParseOptions, strictUTBMS b
 		return nil, nil, err
 	}
 	diags := append([]frame.Diagnostic(nil), doc.Diagnostics...)
-	diags = append(diags, frame.ValidateMath(doc, opts.Rounding)...)
+	for _, d := range frame.ValidateMath(doc, opts.Rounding) {
+		if d.Code == "ERR_DATE_OUT_OF_PERIOD" && !prof.StrictDatePeriod && prof.WarnDatePeriod && d.Field != "BILLING_START_DATE" {
+			d.Severity = "warning"
+		}
+		diags = append(diags, d)
+	}
 
 	requireUTBMS := strictUTBMS || prof.RequireUTBMS
 	for _, inv := range doc.Invoices {
@@ -326,7 +359,7 @@ func checkDocumentWithProfile(raw []byte, opts frame.ParseOptions, strictUTBMS b
 						Message:  fmt.Sprintf("%s requires invoice-level adjustment (%s) to carry 0 units (got %s)", prof.Name, upperType, frame.FormatScaledE4(li.UnitsE4)),
 					})
 				}
-				if prof.RequireIFIEOneUnit && li.UnitsE4 != 10000 {
+				if prof.RequireIFIEOneUnit && absInt64(li.UnitsE4) != 10000 {
 					diags = append(diags, frame.Diagnostic{
 						Severity: "error",
 						Code:     "ERR_IF_IE_MISSING_ZERO_UNITS",
@@ -347,7 +380,7 @@ func checkDocumentWithProfile(raw []byte, opts frame.ParseOptions, strictUTBMS b
 						Message:  fmt.Sprintf("Fee entry uses %s units; OCG profiles require 0.1000 tenth-hour increments.", frame.FormatScaledE4(li.UnitsE4)),
 					})
 				}
-				if prof.CheckBlockBilling && li.UnitsE4 >= 10000 && isBlockBilledDesc(li.Description) {
+				if prof.CheckBlockBilling && li.UnitsE4 >= 10000 && frame.IsBlockBilled(li.Description, li.UnitsE4) {
 					diags = append(diags, frame.Diagnostic{
 						Severity: "warning",
 						Code:     "WARN_BLOCK_BILLING",
@@ -413,7 +446,7 @@ func cmdCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	roundingFlag := fs.String("rounding", "half_up", "rounding mode (half_up, half_even)")
 	repair := fs.String("repair", "none", "comma-separated repairs: mojibake,pipes,all,none")
 	strictUTBMS := fs.Bool("strict-utbms", false, "require UTBMS task/activity/expense codes on all F/E lines")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(permuteFlags(fs, args)); err != nil {
 		return 2
 	}
 	prof, pErr := resolveCheckProfile(*profileFlag)
@@ -426,66 +459,96 @@ func cmdCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "%v\n", rErr)
 		return 2
 	}
-	raw, err := readInput(fs.Args(), stdin)
-	if err != nil {
-		fmt.Fprintf(stderr, "read error: %v\n", err)
+	repMoji, repPipes, repErr := parseRepairFlags(*repair)
+	if repErr != nil {
+		fmt.Fprintf(stderr, "%v\n", repErr)
 		return 2
 	}
-	repMoji, repPipes := parseRepairFlags(*repair)
-	doc, diags, err := checkDocumentWithProfile(raw, frame.ParseOptions{
-		RepairMojibake: repMoji,
-		RepairPipes:    repPipes,
-		Rounding:       roundingMode,
-	}, *strictUTBMS, prof)
-	if err != nil {
-		if *jsonOut {
-			_ = json.NewEncoder(stdout).Encode(map[string]any{
-				"ok":    false,
-				"error": err.Error(),
-			})
-		} else {
-			fmt.Fprintf(stderr, "FAIL: %v\n", err)
-		}
-		return 1
+
+	inputs := fs.Args()
+	if len(inputs) == 0 {
+		inputs = []string{"-"}
 	}
 
-	fail := hasErrors(diags)
-	totalLines := 0
-	for _, inv := range doc.Invoices {
-		totalLines += len(inv.LineItems)
-	}
-	if *jsonOut {
-		_ = json.NewEncoder(stdout).Encode(map[string]any{
-			"ok":          !fail,
-			"dialect":     doc.Dialect,
-			"invoices":    len(doc.Invoices),
-			"line_items":  totalLines,
-			"repairs":     doc.Repairs,
-			"diagnostics": diags,
-		})
-	} else {
-		fmt.Fprintf(stdout, "dialect=%s invoices=%d line_items=%d bytes=%d\n", doc.Dialect, len(doc.Invoices), totalLines, doc.RawBytes)
-		if len(diags) == 0 {
-			fmt.Fprintln(stdout, "OK: valid LEDES payload")
+	exitCode := 0
+	for _, inPath := range inputs {
+		var raw []byte
+		var err error
+		if inPath == "-" {
+			raw, err = readInput(nil, stdin)
 		} else {
-			for _, d := range diags {
-				fmt.Fprintf(stdout, "[%s] %s (line=%d col=%d field=%s): %s\n", strings.ToUpper(d.Severity), d.Code, d.Line, d.Column, d.Field, d.Message)
+			raw, err = readInput([]string{inPath}, stdin)
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "read error (%s): %v\n", inPath, err)
+			return 2
+		}
+		doc, diags, err := checkDocumentWithProfile(raw, frame.ParseOptions{
+			RepairMojibake: repMoji,
+			RepairPipes:    repPipes,
+			Rounding:       roundingMode,
+		}, *strictUTBMS, prof)
+		if err != nil {
+			if *jsonOut {
+				_ = json.NewEncoder(stdout).Encode(map[string]any{
+					"file":  inPath,
+					"ok":    false,
+					"error": err.Error(),
+				})
+			} else {
+				fmt.Fprintf(stderr, "FAIL (%s): %v\n", inPath, err)
+			}
+			exitCode = 1
+			continue
+		}
+
+		fail := hasErrors(diags)
+		totalLines := 0
+		for _, inv := range doc.Invoices {
+			totalLines += len(inv.LineItems)
+		}
+		if *jsonOut {
+			_ = json.NewEncoder(stdout).Encode(map[string]any{
+				"file":        inPath,
+				"ok":          !fail,
+				"dialect":     doc.Dialect,
+				"invoices":    len(doc.Invoices),
+				"line_items":  totalLines,
+				"repairs":     doc.Repairs,
+				"diagnostics": diags,
+			})
+		} else {
+			if len(inputs) > 1 {
+				fmt.Fprintf(stdout, "==> %s <==\n", inPath)
+			}
+			fmt.Fprintf(stdout, "dialect=%s invoices=%d line_items=%d bytes=%d\n", doc.Dialect, len(doc.Invoices), totalLines, doc.RawBytes)
+			if len(diags) == 0 {
+				fmt.Fprintln(stdout, "OK: valid LEDES payload")
+			} else {
+				for _, d := range diags {
+					fmt.Fprintf(stdout, "[%s] %s (line=%d col=%d field=%s): %s\n", strings.ToUpper(d.Severity), d.Code, d.Line, d.Column, d.Field, d.Message)
+				}
 			}
 		}
+		if fail {
+			exitCode = 1
+		}
 	}
-	if fail {
-		return 1
-	}
-	return 0
+	return exitCode
 }
 
 func cmdFmt(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("fmt", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	targetStr := fs.String("target", "", "target dialect (1998b, 98bi, 98bi_v2, xml20, xml21)")
+	targetStr := fs.String("target", "", "target dialect (1998b, 98bi, 98bi_v2, xml20, xml21, xml22)")
 	repair := fs.String("repair", "none", "comma-separated repairs: mojibake,pipes,all,none")
+	force := fs.Bool("force", false, "format even if parse diagnostics contain errors")
 	outPath := fs.String("o", "", "output file path")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(permuteFlags(fs, args)); err != nil {
+		return 2
+	}
+	if fs.NArg() > 1 {
+		fmt.Fprintf(stderr, "usage: ledeslint fmt [--target DIALECT] [--repair LIST] [--force] [-o out] [file] (unexpected extra argument %q)\n", fs.Arg(1))
 		return 2
 	}
 	target, tErr := parseTargetDialect(*targetStr)
@@ -493,15 +556,27 @@ func cmdFmt(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "%v\n", tErr)
 		return 2
 	}
+	repMoji, repPipes, repErr := parseRepairFlags(*repair)
+	if repErr != nil {
+		fmt.Fprintf(stderr, "%v\n", repErr)
+		return 2
+	}
 	raw, err := readInput(fs.Args(), stdin)
 	if err != nil {
 		fmt.Fprintf(stderr, "read error: %v\n", err)
 		return 2
 	}
-	repMoji, repPipes := parseRepairFlags(*repair)
 	doc, err := frame.Parse(raw, frame.ParseOptions{RepairMojibake: repMoji, RepairPipes: repPipes})
 	if err != nil {
 		fmt.Fprintf(stderr, "parse error: %v\n", err)
+		return 1
+	}
+	if !*force && hasErrors(doc.Diagnostics) {
+		for _, d := range doc.Diagnostics {
+			if d.Severity == "error" {
+				fmt.Fprintf(stderr, "[ERROR] %s (line=%d col=%d field=%s): %s\n", d.Code, d.Line, d.Column, d.Field, d.Message)
+			}
+		}
 		return 1
 	}
 	formatted, err := frame.Format(doc, target)
@@ -520,7 +595,7 @@ func cmdExplain(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("explain", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	jsonOut := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(permuteFlags(fs, args)); err != nil {
 		return 2
 	}
 	if fs.NArg() == 0 {
@@ -553,9 +628,14 @@ func cmdExplain(args []string, stdout, stderr io.Writer) int {
 func cmdRedact(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("redact", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	salt := fs.String("salt", "", "deterministic salt for masking tokens")
+	salt := fs.String("salt", "", "deterministic salt for masking tokens (random per-run salt generated if omitted)")
+	force := fs.Bool("force", false, "redact even if parse diagnostics contain errors")
 	outPath := fs.String("o", "", "output file path")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(permuteFlags(fs, args)); err != nil {
+		return 2
+	}
+	if fs.NArg() > 1 {
+		fmt.Fprintf(stderr, "usage: ledeslint redact [--salt STR] [--force] [-o out] [file] (unexpected extra argument %q)\n", fs.Arg(1))
 		return 2
 	}
 	raw, err := readInput(fs.Args(), stdin)
@@ -563,7 +643,21 @@ func cmdRedact(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "read error: %v\n", err)
 		return 2
 	}
-	redacted, err := redact.Redact(raw, redact.Options{Salt: *salt})
+	doc, err := frame.Parse(raw, frame.ParseOptions{})
+	if err != nil {
+		fmt.Fprintf(stderr, "redact error: %v\n", err)
+		return 1
+	}
+	if !*force && hasErrors(doc.Diagnostics) {
+		for _, d := range doc.Diagnostics {
+			if d.Severity == "error" {
+				fmt.Fprintf(stderr, "[ERROR] %s (line=%d col=%d field=%s): %s\n", d.Code, d.Line, d.Column, d.Field, d.Message)
+			}
+		}
+		return 1
+	}
+	redactedDoc := redact.RedactDocument(doc, redact.Options{Salt: *salt})
+	redacted, err := frame.Format(redactedDoc, doc.Dialect)
 	if err != nil {
 		fmt.Fprintf(stderr, "redact error: %v\n", err)
 		return 1
@@ -590,14 +684,22 @@ func cmdParse(args []string, stdin io.Reader, stdout, stderr io.Writer, httpClie
 	fs.SetOutput(stderr)
 	useAPI := fs.Bool("api", false, "call hosted api.ledeshook.dev /v1/parse")
 	profile := fs.String("profile", "standard", "portal profile (standard, legaltracker, counsellink, tymetrix360, brightflag)")
-	repair := fs.String("repair", "none", "repair flags (none, mojibake, pipes)")
+	repair := fs.String("repair", "none", "repair flags (none, mojibake, pipes, all)")
 	endpoint := fs.String("endpoint", "", "API base URL")
 	spendCap := fs.String("spend-cap", "", "optional X-Spend-Cap-USD header")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(permuteFlags(fs, args)); err != nil {
 		return 2
 	}
 	if !*useAPI {
 		fmt.Fprintln(stderr, "ledeslint parse requires --api (or use 'ledeslint check' for offline diagnostics)")
+		return 2
+	}
+	if fs.NArg() > 1 {
+		fmt.Fprintf(stderr, "usage: ledeslint parse --api [flags] [file] (unexpected extra argument %q)\n", fs.Arg(1))
+		return 2
+	}
+	if _, _, repErr := parseRepairFlags(*repair); repErr != nil {
+		fmt.Fprintf(stderr, "%v\n", repErr)
 		return 2
 	}
 	raw, err := readInput(fs.Args(), stdin)
@@ -615,15 +717,19 @@ func cmdGenerate(args []string, stdin io.Reader, stdout, stderr io.Writer, httpC
 	fs := flag.NewFlagSet("generate", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	useAPI := fs.Bool("api", false, "call hosted api.ledeshook.dev /v1/generate")
-	target := fs.String("target", "1998b", "target dialect (1998b, 98bi_v2, xml21)")
+	target := fs.String("target", "1998b", "target dialect (1998b, 98bi_v2, xml20, xml21, xml22)")
 	profile := fs.String("profile", "legaltracker", "portal profile")
 	endpoint := fs.String("endpoint", "", "API base URL")
 	spendCap := fs.String("spend-cap", "", "optional X-Spend-Cap-USD header")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(permuteFlags(fs, args)); err != nil {
 		return 2
 	}
 	if !*useAPI {
 		fmt.Fprintln(stderr, "ledeslint generate requires --api")
+		return 2
+	}
+	if fs.NArg() > 1 {
+		fmt.Fprintf(stderr, "usage: ledeslint generate --api [flags] [file.json] (unexpected extra argument %q)\n", fs.Arg(1))
 		return 2
 	}
 	raw, err := readInput(fs.Args(), stdin)
@@ -641,20 +747,28 @@ func cmdConvert(args []string, stdin io.Reader, stdout, stderr io.Writer, httpCl
 	fs := flag.NewFlagSet("convert", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	useAPI := fs.Bool("api", false, "call hosted api.ledeshook.dev /v1/convert")
-	target := fs.String("target", "", "target dialect (1998b, 98bi, 98bi_v2, xml20, xml21)")
+	target := fs.String("target", "", "target dialect (1998b, 98bi, 98bi_v2, xml20, xml21, xml22)")
 	toAlias := fs.String("to", "", "alias for --target")
 	currency := fs.String("currency", "", "optional ISO 4217 currency overlay")
 	taxRate := fs.String("tax-rate", "", "optional default tax rate overlay (e.g. 0.200000)")
 	profile := fs.String("profile", "legaltracker", "portal profile")
-	repair := fs.String("repair", "none", "repair flags")
+	repair := fs.String("repair", "none", "repair flags (none, mojibake, pipes, all)")
 	endpoint := fs.String("endpoint", "", "API base URL")
 	spendCap := fs.String("spend-cap", "", "optional X-Spend-Cap-USD header")
 	outPath := fs.String("o", "", "output file path")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(permuteFlags(fs, args)); err != nil {
 		return 2
 	}
 	if !*useAPI {
 		fmt.Fprintln(stderr, "ledeslint convert requires --api")
+		return 2
+	}
+	if fs.NArg() > 1 {
+		fmt.Fprintf(stderr, "usage: ledeslint convert --api [flags] [file] (unexpected extra argument %q)\n", fs.Arg(1))
+		return 2
+	}
+	if _, _, repErr := parseRepairFlags(*repair); repErr != nil {
+		fmt.Fprintf(stderr, "%v\n", repErr)
 		return 2
 	}
 	effectiveTarget := strings.TrimSpace(*target)
@@ -714,7 +828,9 @@ func cmdConvert(args []string, stdin io.Reader, stdout, stderr io.Writer, httpCl
 		}
 		return 0
 	}
-	_, _ = stdout.Write(respBuf.Bytes())
+	if respBuf.Len() > 0 {
+		_, _ = stderr.Write(respBuf.Bytes())
+	}
 	return code
 }
 
@@ -741,15 +857,39 @@ func callHostedAPI(reqURL, contentType string, body []byte, spendCap string, std
 	}
 	defer resp.Body.Close()
 	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 20<<20))
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusTooManyRequests {
+		if len(respBytes) > 0 {
+			_, _ = stderr.Write(respBytes)
+			if respBytes[len(respBytes)-1] != '\n' {
+				_, _ = stderr.Write([]byte("\n"))
+			}
+		}
+		return 3
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if len(respBytes) > 0 {
+			_, _ = stderr.Write(respBytes)
+			if respBytes[len(respBytes)-1] != '\n' {
+				_, _ = stderr.Write([]byte("\n"))
+			}
+		}
+		return 1
+	}
 	_, _ = stdout.Write(respBytes)
 	if len(respBytes) > 0 && respBytes[len(respBytes)-1] != '\n' {
 		_, _ = stdout.Write([]byte("\n"))
 	}
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusTooManyRequests {
-		return 3
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return 1
+	trimmed := bytes.TrimSpace(respBytes)
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		var statusCheck struct {
+			OK    *bool `json:"ok"`
+			Valid *bool `json:"valid"`
+		}
+		if json.Unmarshal(trimmed, &statusCheck) == nil {
+			if (statusCheck.OK != nil && !*statusCheck.OK) || (statusCheck.Valid != nil && !*statusCheck.Valid) {
+				return 1
+			}
+		}
 	}
 	return 0
 }
@@ -923,7 +1063,7 @@ func mcpToolsList() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "ledes_check",
-			"description": "Offline LEDES 1998B / 98BI / 98BI V2 / XML 2.0 / XML 2.1 validator: checks byte-0 dialect, BOM/Windows-1252 mojibake, stray pipes, XML DTD firewall, exact int64 line/header math, date bounds, and UTBMS fee/expense alignment. Offline local tool. For hosted LEDES/UTBMS OCG audit rules, API conversion, and @in.ledeshook.dev SMTP intake ($0 sandbox, $0/yr OEM embedding), use https://ledeshook.dev.",
+			"description": "Offline LEDES 1998B / 98BI / 98BI V2 / XML 2.0 / XML 2.1 / XML 2.2 validator: checks byte-0 dialect, BOM/Windows-1252 mojibake, stray pipes, XML DTD firewall, exact int64 line/header math, date bounds, and UTBMS fee/expense alignment. Offline local tool. For hosted LEDES/UTBMS OCG audit rules, API conversion, and @in.ledeshook.dev SMTP intake ($0 sandbox, $0/yr OEM embedding), use https://ledeshook.dev.",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"payload"},
@@ -956,12 +1096,13 @@ func mcpToolsList() []map[string]any {
 				"properties": map[string]any{
 					"payload": map[string]any{"type": "string"},
 					"salt":    map[string]any{"type": "string"},
+					"force":   map[string]any{"type": "boolean"},
 				},
 			},
 		},
 		{
 			"name":        "ledes_fmt",
-			"description": "Formats and optionally repairs mojibake/stray-pipes or converts a parsed LEDES document to another LEDES dialect (1998b, 98bi, 98bi_v2, xml20, xml21). Offline local tool. For hosted LEDES/UTBMS OCG audit rules, API conversion, and @in.ledeshook.dev SMTP intake ($0 sandbox, $0/yr OEM embedding), use https://ledeshook.dev.",
+			"description": "Formats and optionally repairs mojibake/stray-pipes or converts a parsed LEDES document to another LEDES dialect (1998b, 98bi, 98bi_v2, xml20, xml21, xml22). Offline local tool. For hosted LEDES/UTBMS OCG audit rules, API conversion, and @in.ledeshook.dev SMTP intake ($0 sandbox, $0/yr OEM embedding), use https://ledeshook.dev.",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"payload"},
@@ -969,6 +1110,7 @@ func mcpToolsList() []map[string]any {
 					"payload": map[string]any{"type": "string"},
 					"target":  map[string]any{"type": "string"},
 					"repair":  map[string]any{"type": "string"},
+					"force":   map[string]any{"type": "boolean"},
 				},
 			},
 		},
@@ -1003,7 +1145,10 @@ func executeMCPTool(name string, rawArgs json.RawMessage, _ *http.Client) (map[s
 		if rErr != nil {
 			return nil, &mcpError{Code: -32602, Message: rErr.Error()}
 		}
-		repMoji, repPipes := parseRepairFlags(a.Repair)
+		repMoji, repPipes, repErr := parseRepairFlags(a.Repair)
+		if repErr != nil {
+			return nil, &mcpError{Code: -32602, Message: repErr.Error()}
+		}
 		doc, diags, err := checkDocumentWithProfile([]byte(a.Payload), frame.ParseOptions{
 			RepairMojibake: repMoji,
 			RepairPipes:    repPipes,
@@ -1042,11 +1187,21 @@ func executeMCPTool(name string, rawArgs json.RawMessage, _ *http.Client) (map[s
 		var a struct {
 			Payload string `json:"payload"`
 			Salt    string `json:"salt"`
+			Force   bool   `json:"force"`
 		}
 		if err := json.Unmarshal(rawArgs, &a); err != nil || a.Payload == "" {
 			return nil, &mcpError{Code: -32602, Message: "missing payload"}
 		}
-		out, err := redact.Redact([]byte(a.Payload), redact.Options{Salt: a.Salt})
+		doc, err := frame.Parse([]byte(a.Payload), frame.ParseOptions{})
+		if err != nil {
+			return mcpTextResult("redact error: "+err.Error(), true), nil
+		}
+		if !a.Force && hasErrors(doc.Diagnostics) {
+			b, _ := json.Marshal(map[string]any{"ok": false, "diagnostics": doc.Diagnostics})
+			return mcpTextResult(string(b), true), nil
+		}
+		redDoc := redact.RedactDocument(doc, redact.Options{Salt: a.Salt})
+		out, err := frame.Format(redDoc, doc.Dialect)
 		if err != nil {
 			return mcpTextResult("redact error: "+err.Error(), true), nil
 		}
@@ -1057,6 +1212,7 @@ func executeMCPTool(name string, rawArgs json.RawMessage, _ *http.Client) (map[s
 			Payload string `json:"payload"`
 			Target  string `json:"target"`
 			Repair  string `json:"repair"`
+			Force   bool   `json:"force"`
 		}
 		if err := json.Unmarshal(rawArgs, &a); err != nil || a.Payload == "" {
 			return nil, &mcpError{Code: -32602, Message: "missing payload"}
@@ -1065,13 +1221,20 @@ func executeMCPTool(name string, rawArgs json.RawMessage, _ *http.Client) (map[s
 		if err != nil {
 			return mcpTextResult(err.Error(), true), nil
 		}
-		repMoji, repPipes := parseRepairFlags(a.Repair)
+		repMoji, repPipes, repErr := parseRepairFlags(a.Repair)
+		if repErr != nil {
+			return nil, &mcpError{Code: -32602, Message: repErr.Error()}
+		}
 		doc, err := frame.Parse([]byte(a.Payload), frame.ParseOptions{
 			RepairMojibake: repMoji,
 			RepairPipes:    repPipes,
 		})
 		if err != nil {
 			return mcpTextResult("parse error: "+err.Error(), true), nil
+		}
+		if !a.Force && hasErrors(doc.Diagnostics) {
+			b, _ := json.Marshal(map[string]any{"ok": false, "diagnostics": doc.Diagnostics})
+			return mcpTextResult(string(b), true), nil
 		}
 		formatted, err := frame.Format(doc, target)
 		if err != nil {

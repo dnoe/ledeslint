@@ -57,7 +57,7 @@ func ScanXMLFirewall(raw []byte) error {
 	return nil
 }
 
-// ParseXMLDocument streams LEDES XML 2.0 / 2.1 into the unified Document AST with depth <= 16.
+// ParseXMLDocument streams LEDES XML 2.0 / 2.1 / 2.2 into the unified Document AST with depth <= 16.
 func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document, error) {
 	if err := ScanXMLFirewall(raw); err != nil {
 		return nil, err
@@ -76,9 +76,29 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 	doc.Diagnostics = append(doc.Diagnostics, encDiags...)
 	doc.Repairs = append(doc.Repairs, encRepairs...)
 
+	alreadyUTF8 := utf8.Valid(cleaned)
 	dec := xml.NewDecoder(bytes.NewReader(cleaned))
 	dec.Entity = map[string]string{} // disable custom XML entity expansion
 	dec.Strict = true
+	dec.CharsetReader = func(charset string, input io.Reader) (io.Reader, error) {
+		norm := strings.ToLower(strings.TrimSpace(charset))
+		switch norm {
+		case "utf-8", "utf8", "us-ascii", "ascii":
+			return input, nil
+		case "iso-8859-1", "iso8859-1", "latin1", "latin-1", "iso_8859-1":
+			if alreadyUTF8 {
+				return input, nil
+			}
+			return newSingleByteUTF8Reader(input, false), nil
+		case "windows-1252", "cp1252", "x-cp1252":
+			if alreadyUTF8 {
+				return input, nil
+			}
+			return newSingleByteUTF8Reader(input, true), nil
+		default:
+			return nil, fmt.Errorf("unsupported XML charset %q", charset)
+		}
+	}
 
 	rounding := opts.Rounding
 	if rounding == "" {
@@ -105,6 +125,7 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 		amtRaw   string
 		amtLine  int
 		taxType  string
+		taxOnTax bool
 	}
 	type pendingLine struct {
 		item       LineItem
@@ -129,11 +150,15 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 
 	var curTax pendingLineTax
 	var curExt *ExtendHeader
+	var curExtItems []ExtendHeader
+	var curExtDataName, curExtDataValue string
+	inExtendData := false
 	inTax := false
 	inTK := false
 	inTKSum := false
 	var tkFirst, tkLast, tkID, tkClass, tkName string
 	var curTKSum tkSummaryEntry
+	totalTKSums := 0
 
 	var rawInvTotal, rawInvTotalField string
 	var rawInvTotalLine int
@@ -222,25 +247,6 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 				addDecimalErrAt(rawInvTaxLine, rawInvTaxField, rawInvTax, err)
 			} else {
 				curInv.ReportedTaxTotalMinor = v
-			}
-		}
-		for _, ht := range pendingHeaderTaxes {
-			tx, err := ParseMinor(ht.raw, ms)
-			if err != nil {
-				addDecimalErrAt(ht.line, ht.field, ht.raw, err)
-				continue
-			}
-			if curInv.ReportedTaxTotalRaw == "" {
-				if newRep, ok := AddInt64Checked(curInv.ReportedTaxTotalMinor, tx); ok {
-					curInv.ReportedTaxTotalMinor = newRep
-				} else {
-					addOverflowErrAt(ht.line, "tx_amt", "invoice reported tax total overflows int64")
-				}
-			}
-			if newComp, ok := AddInt64Checked(curInv.ComputedTaxMinor, tx); ok {
-				curInv.ComputedTaxMinor = newComp
-			} else {
-				addOverflowErrAt(ht.line, "tx_amt", "invoice computed tax total overflows int64")
 			}
 		}
 
@@ -374,15 +380,19 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 				}
 			}
 
+			hasLineTaxes := false
 			for _, pt := range pl.taxRaws {
+				hasLineTaxes = true
 				var lt LineTax
+				lt.TaxOnTax = pt.taxOnTax
 				if pt.rateRaw != "" {
 					lt.RateRaw = pt.rateRaw
-					v, err := ParseScaledE6(pt.rateRaw)
+					v10, err := ParseScaledE10(pt.rateRaw)
 					if err != nil {
 						addDecimalErrAt(pt.rateLine, "tx_rate", pt.rateRaw, err)
 					} else {
-						lt.RateE6 = v
+						lt.RateE10 = v10
+						lt.RateE6 = RateE10ToE6(v10)
 					}
 				}
 				if pt.amtRaw != "" {
@@ -405,13 +415,15 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 				li.Taxes = append(li.Taxes, lt)
 				if len(li.Taxes) == 1 {
 					li.TaxRateE6 = lt.RateE6
+					li.TaxRateE10 = lt.RateE10
 					li.TaxRateRaw = lt.RateRaw
 					li.TaxTotalMinor = lt.TotalMinor
 					li.TaxTotalRaw = lt.TotalRaw
 					li.TaxType = lt.Type
 				} else {
-					if newRate, ok := AddInt64Checked(li.TaxRateE6, lt.RateE6); ok {
-						li.TaxRateE6 = newRate
+					if newRateE10, ok := AddInt64Checked(li.TaxRateE10, lt.RateE10); ok {
+						li.TaxRateE10 = newRateE10
+						li.TaxRateE6 = RateE10ToE6(newRateE10)
 					} else {
 						addOverflowErrAt(pt.rateLine, "tx_rate", "line tax rate sum overflows int64")
 					}
@@ -431,6 +443,7 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 					}
 				}
 			}
+			_ = hasLineTaxes
 
 			// Enforce mandatory line item fields matching pipe dialects.
 			requireNonEmptyAt(pl.openLine, "LINE_ITEM_TOTAL", li.TotalRaw)
@@ -463,6 +476,36 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 				addOverflowErrAt(pl.openLine, "total_amount", fmt.Sprintf("invoice %s net total sum overflows int64", curInv.InvoiceNumber))
 			}
 			curInv.LineItems = append(curInv.LineItems, *li)
+		}
+
+		// Only apply invoice-level <tax> summary elements when no line-level taxes exist, avoiding double counting.
+		anyLineTaxes := false
+		for _, li := range curInv.LineItems {
+			if len(li.Taxes) > 0 || li.TaxTotalMinor != 0 || li.TaxRateE10 != 0 || li.TaxRateE6 != 0 {
+				anyLineTaxes = true
+				break
+			}
+		}
+		if !anyLineTaxes {
+			for _, ht := range pendingHeaderTaxes {
+				tx, err := ParseMinor(ht.raw, ms)
+				if err != nil {
+					addDecimalErrAt(ht.line, ht.field, ht.raw, err)
+					continue
+				}
+				if curInv.ReportedTaxTotalRaw == "" {
+					if newRep, ok := AddInt64Checked(curInv.ReportedTaxTotalMinor, tx); ok {
+						curInv.ReportedTaxTotalMinor = newRep
+					} else {
+						addOverflowErrAt(ht.line, "tx_amt", "invoice reported tax total overflows int64")
+					}
+				}
+				if newComp, ok := AddInt64Checked(curInv.ComputedTaxMinor, tx); ok {
+					curInv.ComputedTaxMinor = newComp
+				} else {
+					addOverflowErrAt(ht.line, "tx_amt", "invoice computed tax total overflows int64")
+				}
+			}
 		}
 
 		doc.Invoices = append(doc.Invoices, *curInv)
@@ -516,6 +559,8 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 
 			if len(stack) == 1 {
 				switch name {
+				case "ledesxmlebilling2.2", "ledesxml2.2":
+					doc.Dialect = DialectXML22
 				case "ledesxmlebilling2.1", "ledesxml2.1":
 					doc.Dialect = DialectXML21
 				case "ledesxmlebilling2.0", "ledesxml2.0":
@@ -523,6 +568,10 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 				case "ledesxmlebilling", "ledesxml", "ledesxm":
 					for _, attr := range t.Attr {
 						lowerVal := strings.ToLower(attr.Value)
+						if strings.Contains(lowerVal, "2.2") || strings.Contains(lowerVal, "ledes22") {
+							doc.Dialect = DialectXML22
+							break
+						}
 						if strings.Contains(lowerVal, "2.1") || strings.Contains(lowerVal, "ledes21") {
 							doc.Dialect = DialectXML21
 						}
@@ -556,6 +605,10 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 					}
 				}
 			case "tksum":
+				totalTKSums++
+				if totalTKSums > maxLines {
+					return nil, fmt.Errorf("%w: tksum count exceeds maximum (%d)", ErrPayloadTooLarge, maxLines)
+				}
 				inTKSum = true
 				curTKSum = tkSummaryEntry{}
 			case "invoice":
@@ -597,7 +650,7 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 				pendingLines = nil
 				pendingHeaderTaxes = nil
 				matterStartIdx = 0
-			case "fee", "expense", "inv_adj", "line_item", "inv_disc_cred", "matter_disc_cred", "matter_adj":
+			case "fee", "expense", "inv_adj", "line_item", "inv_disc_cred", "matter_disc_cred", "matter_adj", "fee_item_disc_cred", "expense_item_disc_cred":
 				if curInv == nil {
 					if len(doc.Invoices) >= maxInv {
 						return nil, fmt.Errorf("%w: invoice count exceeds maximum (%d)", ErrPayloadTooLarge, maxInv)
@@ -617,8 +670,11 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 					typ = "E"
 				case "inv_adj":
 					typ = "IF"
-				case "inv_disc_cred", "matter_disc_cred", "matter_adj":
+				case "inv_disc_cred", "matter_disc_cred", "matter_adj", "fee_item_disc_cred":
 					typ = "IF"
+					isDiscCred = true
+				case "expense_item_disc_cred":
+					typ = "IE"
 					isDiscCred = true
 				}
 				curLineMeta = &pendingLine{
@@ -646,15 +702,19 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 						}
 					}
 				}
-			case "tax":
+			case "tax", "tax_tier_detail":
 				inTax = true
 				curTax = pendingLineTax{}
 			case "tk", "timekeeper":
 				inTK = true
 				tkFirst, tkLast, tkID, tkClass, tkName = "", "", "", "", ""
 			case "extend_header":
-				doc.Dialect = DialectXML21
+				if doc.Dialect == DialectXML20 {
+					doc.Dialect = DialectXML21
+				}
 				curExt = &ExtendHeader{}
+				curExtItems = nil
+				inExtendData = false
 				for _, attr := range t.Attr {
 					switch strings.ToLower(attr.Name.Local) {
 					case "vendor":
@@ -668,6 +728,12 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 					case "value":
 						curExt.Value = attr.Value
 					}
+				}
+			case "extend_data":
+				if curExt != nil {
+					inExtendData = true
+					curExtDataName = ""
+					curExtDataValue = ""
 				}
 			}
 
@@ -689,16 +755,58 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 
 			switch {
 			case curExt != nil && name == "extend_header":
-				if curExt.Value == "" && val != "" {
-					curExt.Value = val
-				}
-				if curInv != nil {
-					if len(curInv.ExtendHeaders) >= maxLines {
-						return nil, fmt.Errorf("%w: extend_header count exceeds maximum (%d)", ErrPayloadTooLarge, maxLines)
+				if len(curExtItems) > 0 {
+					for _, item := range curExtItems {
+						if item.Vendor == "" {
+							item.Vendor = curExt.Vendor
+						}
+						if item.App == "" {
+							item.App = curExt.App
+						}
+						if item.Sequence == "" {
+							item.Sequence = curExt.Sequence
+						}
+						if curInv != nil {
+							if len(curInv.ExtendHeaders) >= maxLines {
+								return nil, fmt.Errorf("%w: extend_header count exceeds maximum (%d)", ErrPayloadTooLarge, maxLines)
+							}
+							curInv.ExtendHeaders = append(curInv.ExtendHeaders, item)
+						}
 					}
-					curInv.ExtendHeaders = append(curInv.ExtendHeaders, *curExt)
+				} else {
+					if curExt.Value == "" && val != "" {
+						curExt.Value = val
+					}
+					if curInv != nil {
+						if len(curInv.ExtendHeaders) >= maxLines {
+							return nil, fmt.Errorf("%w: extend_header count exceeds maximum (%d)", ErrPayloadTooLarge, maxLines)
+						}
+						curInv.ExtendHeaders = append(curInv.ExtendHeaders, *curExt)
+					}
 				}
 				curExt = nil
+				curExtItems = nil
+				inExtendData = false
+
+			case curExt != nil && inExtendData && name == "extend_data":
+				inExtendData = false
+				if curExtDataName != "" || curExtDataValue != "" {
+					curExtItems = append(curExtItems, ExtendHeader{
+						Vendor:   curExt.Vendor,
+						App:      curExt.App,
+						Sequence: curExt.Sequence,
+						Name:     curExtDataName,
+						Value:    curExtDataValue,
+					})
+				}
+
+			case curExt != nil && inExtendData:
+				switch name {
+				case "ext_name", "name":
+					curExtDataName = val
+				case "ext_value", "value":
+					curExtDataValue = val
+				}
 
 			case curExt != nil && parent == "extend_header":
 				switch name {
@@ -715,7 +823,9 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 				}
 
 			case name == "regulatory_statement":
-				doc.Dialect = DialectXML21
+				if doc.Dialect == DialectXML20 {
+					doc.Dialect = DialectXML21
+				}
 				if curInv != nil && val != "" {
 					if len(curInv.RegulatoryStatements) >= maxLines {
 						return nil, fmt.Errorf("%w: regulatory_statement count exceeds maximum (%d)", ErrPayloadTooLarge, maxLines)
@@ -723,7 +833,7 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 					curInv.RegulatoryStatements = append(curInv.RegulatoryStatements, val)
 				}
 
-			case inTax && name == "tax":
+			case inTax && (name == "tax" || name == "tax_tier_detail"):
 				inTax = false
 				if curLineMeta != nil {
 					curLineMeta.taxRaws = append(curLineMeta.taxRaws, curTax)
@@ -746,6 +856,9 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 					curTax.amtLine = lineNo
 				case "tx_type", "tax_type", "type":
 					curTax.taxType = val
+				case "tax_on_tax":
+					up := strings.ToUpper(val)
+					curTax.taxOnTax = up == "Y" || up == "YES" || up == "TRUE" || up == "1"
 				}
 
 			case inTKSum && name == "tksum":
@@ -802,7 +915,7 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 					tkClass = val
 				}
 
-			case curLineMeta != nil && (name == "fee" || name == "expense" || name == "inv_adj" || name == "line_item" || name == "inv_disc_cred" || name == "matter_disc_cred" || name == "matter_adj"):
+			case curLineMeta != nil && (name == "fee" || name == "expense" || name == "inv_adj" || name == "line_item" || name == "inv_disc_cred" || name == "matter_disc_cred" || name == "matter_adj" || name == "fee_item_disc_cred" || name == "expense_item_disc_cred"):
 				if curInv != nil {
 					curLineMeta.item.LawFirmMatterID = firstNonEmptyStr(curLineMeta.item.LawFirmMatterID, matter.lfMatterID, curInv.LawFirmMatterID)
 					curLineMeta.item.ClientMatterID = firstNonEmptyStr(curLineMeta.item.ClientMatterID, matter.clMatterID, curInv.ClientMatterID)
@@ -862,7 +975,7 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 				case "base_amount":
 					curLineMeta.item.BaseAmountRaw = val
 					curLineMeta.baseLine = lineNo
-				case "adjustment_amount", "line_item_adjustment_amount", "item_disc_cred_amount", "disc_cred_amount", "inv_disc_cred_amount", "matter_disc_cred_amount", "adj_amount":
+				case "adjustment_amount", "line_item_adjustment_amount", "item_disc_cred_amount", "disc_cred_amount", "inv_disc_cred_amount", "matter_disc_cred_amount", "adj_amount", "discount":
 					if val != "" {
 						curLineMeta.adjRaws = append(curLineMeta.adjRaws, pendingAmt{raw: val, field: name, line: lineNo})
 					}
@@ -908,7 +1021,31 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 				case "inv_currency", "currency":
 					if val != "" {
 						curInv.Currency = strings.ToUpper(val)
+						if !IsValidISOCurrency(curInv.Currency) {
+							doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+								Severity: "error",
+								Code:     "ERR_INVALID_CURRENCY",
+								Line:     lineNo,
+								Field:    "INVOICE_CURRENCY",
+								Message:  fmt.Sprintf("invalid ISO 4217 inv_currency %q at line %d", previewDiagStr(curInv.Currency), lineNo),
+							})
+						}
 						curInv.MinorScale = CurrencyMinorScale(curInv.Currency)
+					}
+				case "inv_other_iso":
+					if val != "" {
+						otherCur := strings.ToUpper(val)
+						if !IsValidISOCurrency(otherCur) {
+							doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+								Severity: "error",
+								Code:     "ERR_INVALID_CURRENCY",
+								Line:     lineNo,
+								Field:    "INVOICE_TAX_CURRENCY",
+								Message:  fmt.Sprintf("invalid ISO 4217 inv_other_iso %q at line %d", previewDiagStr(otherCur), lineNo),
+							})
+						} else if curInv.InvoiceTaxCurrency == "" {
+							curInv.InvoiceTaxCurrency = otherCur
+						}
 					}
 				case "inv_total_net_due", "inv_total", "invoice_total":
 					curInv.ReportedTotalRaw = val
@@ -939,7 +1076,7 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 					curInv.PONumber = val
 				}
 
-			case parent == "firm":
+			case parent == "firm" || parent == "lf_address":
 				switch name {
 				case "lf_id", "law_firm_id":
 					firm.id = val
@@ -953,15 +1090,15 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 					firm.addr2 = val
 				case "city":
 					firm.city = val
-				case "state":
+				case "state", "state_province":
 					firm.state = val
-				case "zip", "postcode":
+				case "zip", "postcode", "zip_postal_code":
 					firm.post = val
 				case "country":
 					firm.country = val
 				}
 
-			case parent == "client":
+			case parent == "client" || parent == "cl_address":
 				switch name {
 				case "cl_id", "client_id":
 					client.id = val
@@ -975,9 +1112,9 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 					client.addr2 = val
 				case "city":
 					client.city = val
-				case "state":
+				case "state", "state_province":
 					client.state = val
-				case "zip", "postcode":
+				case "zip", "postcode", "zip_postal_code":
 					client.post = val
 				case "country":
 					client.country = val
@@ -1053,7 +1190,44 @@ func xmlDecodedUTF8Len(s string) int {
 	return n
 }
 
-// FormatXMLDocument serializes a Document into deterministic LEDES XML 2.0 or 2.1.
+type singleByteUTF8Reader struct {
+	r       io.Reader
+	win1252 bool
+	buf     [4096]byte
+	pending bytes.Buffer
+}
+
+func newSingleByteUTF8Reader(r io.Reader, win1252 bool) io.Reader {
+	return &singleByteUTF8Reader{r: r, win1252: win1252}
+}
+
+func (s *singleByteUTF8Reader) Read(p []byte) (int, error) {
+	if s.pending.Len() > 0 {
+		return s.pending.Read(p)
+	}
+	n, err := s.r.Read(s.buf[:])
+	if n > 0 {
+		for i := 0; i < n; i++ {
+			b := s.buf[i]
+			if b < 0x80 {
+				s.pending.WriteByte(b)
+			} else if s.win1252 {
+				if r, ok := cp1252ToRune[b]; ok {
+					s.pending.WriteRune(r)
+				} else {
+					s.pending.WriteRune(rune(b))
+				}
+			} else {
+				s.pending.WriteRune(rune(b))
+			}
+		}
+		outN, _ := s.pending.Read(p)
+		return outN, err
+	}
+	return 0, err
+}
+
+// FormatXMLDocument serializes a Document into deterministic LEDES XML 2.0, 2.1, or 2.2.
 func FormatXMLDocument(doc *Document, target Dialect) ([]byte, error) {
 	if doc == nil {
 		return nil, ErrUnknownDialect
@@ -1064,10 +1238,15 @@ func FormatXMLDocument(doc *Document, target Dialect) ([]byte, error) {
 	rootTag := "ledesxmlebilling2.1"
 	ns := "http://www.ledes.org/ledes21.xsd"
 	ver := "2.1"
-	if target == DialectXML20 {
+	switch target {
+	case DialectXML20:
 		rootTag = "ledesxmlebilling2.0"
 		ns = "http://www.ledes.org/ledes20.xsd"
 		ver = "2.0"
+	case DialectXML22:
+		rootTag = "ledesxmlebilling2.2"
+		ns = "http://www.ledes.org/ledes22.xsd"
+		ver = "2.2"
 	}
 
 	var buf bytes.Buffer
@@ -1111,7 +1290,7 @@ func FormatXMLDocument(doc *Document, target Dialect) ([]byte, error) {
 			}
 			computedNet += lineNet
 			computedTax += li.TaxTotalMinor
-			if len(li.Taxes) > 0 || li.TaxRateE6 != 0 || li.TaxTotalMinor != 0 || li.TaxType != "" {
+			if len(li.Taxes) > 0 || li.TaxRateE10 != 0 || li.TaxRateE6 != 0 || li.TaxTotalMinor != 0 || li.TaxType != "" {
 				hasLineTax = true
 			}
 		}
@@ -1154,15 +1333,15 @@ func FormatXMLDocument(doc *Document, target Dialect) ([]byte, error) {
 		buf.WriteString("        <invoice_info>\n")
 		writeTag("          ", "inv_id", inv.InvoiceNumber)
 		writeTag("          ", "inv_date", inv.InvoiceDate)
-		writeTag("          ", "inv_start_date", inv.BillingStartDate)
-		writeTag("          ", "inv_end_date", inv.BillingEndDate)
+		writeTag("          ", "inv_start_date", firstNonEmptyStr(inv.BillingStartDate, inv.InvoiceDate))
+		writeTag("          ", "inv_end_date", firstNonEmptyStr(inv.BillingEndDate, inv.InvoiceDate))
 		writeTag("          ", "inv_currency", cur)
 		writeTag("          ", "account_type", inv.AccountType)
 		writeTag("          ", "inv_desc", inv.Description)
 		writeTag("          ", "inv_net_total", FormatMinor(invNet, ms))
 		writeTag("          ", "inv_tax_total", FormatMinor(invTax, ms))
 		writeTag("          ", "inv_total_net_due", FormatMinor(invTot, ms))
-		if ver == "2.1" {
+		if ver == "2.1" || ver == "2.2" {
 			for _, rs := range inv.RegulatoryStatements {
 				writeTag("          ", "regulatory_statement", rs)
 			}
@@ -1236,8 +1415,14 @@ func FormatXMLDocument(doc *Document, target Dialect) ([]byte, error) {
 					writeTag("            ", "vendor", eh.Vendor)
 					writeTag("            ", "app", eh.App)
 					writeTag("            ", "sequence", eh.Sequence)
-					writeTag("            ", "name", eh.Name)
-					writeTag("            ", "value", eh.Value)
+					buf.WriteString("            <extend_data>\n")
+					writeTag("              ", "ext_name", firstNonEmptyStr(eh.Name, "ext"))
+					if eh.Value == "" {
+						buf.WriteString("              <ext_value></ext_value>\n")
+					} else {
+						writeTag("              ", "ext_value", eh.Value)
+					}
+					buf.WriteString("            </extend_data>\n")
 					buf.WriteString("          </extend_header>\n")
 				}
 			}
@@ -1324,11 +1509,21 @@ func FormatXMLDocument(doc *Document, target Dialect) ([]byte, error) {
 				writeTag("            ", "tk_lname", li.TimekeeperLast)
 				writeTag("            ", "tk_level", li.TimekeeperClass)
 				writeTag("            ", "task_code", li.TaskCode)
-				writeTag("            ", "activity_code", li.ActivityCode)
-				writeTag("            ", "expense_code", li.ExpenseCode)
-				writeTag("            ", "charge_desc", li.Description)
-				writeTag("            ", "units", FormatScaledE4(li.UnitsE4))
-				writeTag("            ", "rate", FormatScaledE4(li.RateE4))
+				if tag != "expense" {
+					writeTag("            ", "activity_code", li.ActivityCode)
+				}
+				if tag != "fee" {
+					writeTag("            ", "expense_code", li.ExpenseCode)
+				}
+				writeTag("            ", "charge_desc", firstNonEmptyStr(li.Description, "N/A"))
+				outUnitsE4 := li.UnitsE4
+				outRateE4 := li.RateE4
+				if outRateE4 < 0 {
+					outUnitsE4 = -outUnitsE4
+					outRateE4 = -outRateE4
+				}
+				writeTag("            ", "units", FormatScaledE4(outUnitsE4))
+				writeTag("            ", "rate", FormatScaledE4(outRateE4))
 				if li.BaseAmountRaw != "" || li.BaseAmountMinor != 0 {
 					writeTag("            ", "base_amount", FormatMinor(li.BaseAmountMinor, ms))
 				}
@@ -1343,17 +1538,20 @@ func FormatXMLDocument(doc *Document, target Dialect) ([]byte, error) {
 				if len(li.Taxes) > 0 {
 					for _, lt := range li.Taxes {
 						buf.WriteString("            <tax>\n")
-						if lt.RateE6 != 0 {
-							writeTag("              ", "tx_rate", FormatScaledE6(lt.RateE6))
+						if lt.RateE10 != 0 || lt.RateE6 != 0 {
+							writeTag("              ", "tx_rate", FormatTaxRate(lt.RateE10, lt.RateE6))
 						}
 						writeTag("              ", "tx_amt", FormatMinor(lt.TotalMinor, ms))
 						writeTag("              ", "tx_type", lt.Type)
+						if lt.TaxOnTax {
+							writeTag("              ", "tax_on_tax", "Y")
+						}
 						buf.WriteString("            </tax>\n")
 					}
-				} else if li.TaxRateE6 != 0 || li.TaxTotalMinor != 0 || li.TaxType != "" {
+				} else if li.TaxRateE10 != 0 || li.TaxRateE6 != 0 || li.TaxTotalMinor != 0 || li.TaxType != "" {
 					buf.WriteString("            <tax>\n")
-					if li.TaxRateE6 != 0 {
-						writeTag("              ", "tx_rate", FormatScaledE6(li.TaxRateE6))
+					if li.TaxRateE10 != 0 || li.TaxRateE6 != 0 {
+						writeTag("              ", "tx_rate", FormatTaxRate(li.TaxRateE10, li.TaxRateE6))
 					}
 					writeTag("              ", "tx_amt", FormatMinor(li.TaxTotalMinor, ms))
 					writeTag("              ", "tx_type", li.TaxType)

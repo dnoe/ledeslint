@@ -146,3 +146,49 @@ func TestRedactEdgeCasesNIT650(t *testing.T) {
 		t.Fatalf("expected explicit bad 0.00 total to be preserved after Redact, got %+v", rDoc.Invoices[0])
 	}
 }
+
+func TestRedactParenthesizedNumbersMultilineExtendHeadersAndRandomSalt(t *testing.T) {
+	nar := RedactNarrative("salt-x", "Call (412)555-0199 re SSN (123456789) and (1)whistleblower-Jane-Doe.\n(1.5)\nSecretProject")
+	for _, secret := range []string{"412", "555-0199", "123456789", "whistleblower", "Jane", "Doe", "SecretProject"} {
+		if strings.Contains(nar, secret) {
+			t.Fatalf("RedactNarrative leaked %q in %q", secret, nar)
+		}
+	}
+	if !strings.Contains(nar, "\n(1.5)\n") {
+		t.Fatalf("expected newline preservation around (1.5), got %q", nar)
+	}
+
+	// Empty Salt generates a fresh non-deterministic random salt per Redact call.
+	in := "LEDES1998B[]\n" +
+		strings.Join(frame.Headers1998B, "|") + "[]\n" +
+		"20261130|INV-1|CL-1|M-1|500.00|20261101|20261130|Proj|1|F|1.0000|0.00|500.00|20261112|L310||A103|TK-1|Draft Secret brief (1.0).|LF-1|500.0000|J. Doe|PT|CM-1[]\n"
+	r1, err := Redact([]byte(in), Options{})
+	if err != nil {
+		t.Fatalf("Redact random salt 1: %v", err)
+	}
+	r2, err := Redact([]byte(in), Options{})
+	if err != nil {
+		t.Fatalf("Redact random salt 2: %v", err)
+	}
+	if string(r1) == string(r2) {
+		t.Fatalf("expected empty Salt to use unique per-run random salt")
+	}
+
+	// ExtendHeader Vendor/App/Name/Value must all be masked.
+	doc := &frame.Document{
+		Dialect: frame.DialectXML21,
+		Invoices: []frame.Invoice{{
+			InvoiceNumber: "INV-1",
+			ExtendHeaders: []frame.ExtendHeader{{
+				Vendor: "SecretVendor", App: "SecretApp", Name: "SecretKey", Value: "SecretVal",
+			}},
+		}},
+	}
+	rd := RedactDocument(doc, Options{Salt: "fixed"})
+	eh := rd.Invoices[0].ExtendHeaders[0]
+	for _, s := range []string{"SecretVendor", "SecretApp", "SecretKey", "SecretVal"} {
+		if strings.Contains(eh.Vendor+eh.App+eh.Name+eh.Value, s) {
+			t.Fatalf("ExtendHeader leaked %q: %+v", s, eh)
+		}
+	}
+}

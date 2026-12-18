@@ -22,6 +22,43 @@ func CurrencyMinorScale(code string) int {
 	}
 }
 
+var iso4217Currencies = map[string]bool{
+	"AED": true, "AFN": true, "ALL": true, "AMD": true, "ANG": true, "AOA": true,
+	"ARS": true, "AUD": true, "AWG": true, "AZN": true, "BAM": true, "BBD": true,
+	"BDT": true, "BGN": true, "BHD": true, "BIF": true, "BMD": true, "BND": true,
+	"BOB": true, "BOV": true, "BRL": true, "BSD": true, "BTN": true, "BWP": true,
+	"BYN": true, "BZD": true, "CAD": true, "CDF": true, "CHE": true, "CHF": true,
+	"CHW": true, "CLF": true, "CLP": true, "CNY": true, "COP": true, "COU": true,
+	"CRC": true, "CUC": true, "CUP": true, "CVE": true, "CZK": true, "DJF": true,
+	"DKK": true, "DOP": true, "DZD": true, "EGP": true, "ERN": true, "ETB": true,
+	"EUR": true, "FJD": true, "FKP": true, "GBP": true, "GEL": true, "GHS": true,
+	"GIP": true, "GMD": true, "GNF": true, "GTQ": true, "GYD": true, "HKD": true,
+	"HNL": true, "HRK": true, "HTG": true, "HUF": true, "IDR": true, "ILS": true,
+	"INR": true, "IQD": true, "IRR": true, "ISK": true, "JMD": true, "JOD": true,
+	"JPY": true, "KES": true, "KGS": true, "KHR": true, "KMF": true, "KPW": true,
+	"KRW": true, "KWD": true, "KYD": true, "KZT": true, "LAK": true, "LBP": true,
+	"LKR": true, "LRD": true, "LSL": true, "LYD": true, "MAD": true, "MDL": true,
+	"MGA": true, "MKD": true, "MMK": true, "MNT": true, "MOP": true, "MRU": true,
+	"MUR": true, "MVR": true, "MWK": true, "MXN": true, "MXV": true, "MYR": true,
+	"MZN": true, "NAD": true, "NGN": true, "NIO": true, "NOK": true, "NPR": true,
+	"NZD": true, "OMR": true, "PAB": true, "PEN": true, "PGK": true, "PHP": true,
+	"PKR": true, "PLN": true, "PYG": true, "QAR": true, "RON": true, "RSD": true,
+	"RUB": true, "RWF": true, "SAR": true, "SBD": true, "SCR": true, "SDG": true,
+	"SEK": true, "SGD": true, "SHP": true, "SLE": true, "SLL": true, "SOS": true,
+	"SRD": true, "SSP": true, "STN": true, "SVC": true, "SYP": true, "SZL": true,
+	"THB": true, "TJS": true, "TMT": true, "TND": true, "TOP": true, "TRY": true,
+	"TTD": true, "TWD": true, "TZS": true, "UAH": true, "UGX": true, "USD": true,
+	"USN": true, "UYI": true, "UYU": true, "UYW": true, "UZS": true, "VED": true,
+	"VES": true, "VND": true, "VUV": true, "WST": true, "XAF": true, "XCD": true,
+	"XCG": true, "XDR": true, "XOF": true, "XPF": true, "YER": true, "ZAR": true,
+	"ZMW": true, "ZWL": true,
+}
+
+// IsValidISOCurrency reports whether code is a recognized ISO 4217 alphabetic currency code.
+func IsValidISOCurrency(code string) bool {
+	return iso4217Currencies[strings.ToUpper(strings.TrimSpace(code))]
+}
+
 func previewNumericRaw(raw string) string {
 	s := strings.TrimSpace(raw)
 	count := 0
@@ -40,7 +77,7 @@ func ParseDecimalScaled(raw string, scale int) (int64, error) {
 }
 
 func parseDecimalScaled(raw string, scale int, strictPrecision bool) (int64, error) {
-	if scale < 0 || scale > 9 {
+	if scale < 0 || scale > 10 {
 		return 0, fmt.Errorf("invalid decimal scale %d", scale)
 	}
 	s := strings.TrimSpace(raw)
@@ -175,9 +212,10 @@ func FormatDecimalScaled(val int64, scale int) string {
 	return string(b)
 }
 
-// ParseScaledE4 parses a 1e-4 scaled value (units or unit cost).
+// ParseScaledE4 parses a 1e-4 scaled value (units or unit cost),
+// rejecting non-zero digits past 4 fractional places.
 func ParseScaledE4(raw string) (int64, error) {
-	return ParseDecimalScaled(raw, 4)
+	return parseDecimalScaled(raw, 4, true)
 }
 
 // FormatScaledE4 formats a 1e-4 scaled int64 (e.g. 24000 -> "2.4000").
@@ -193,6 +231,90 @@ func ParseScaledE6(raw string) (int64, error) {
 // FormatScaledE6 formats a 1e-6 scaled int64.
 func FormatScaledE6(val int64) string {
 	return FormatDecimalScaled(val, 6)
+}
+
+// ParseScaledE10 parses a 1e-10 scaled tax rate (LEDES XML TaxRateDecimal fractionDigits=10),
+// rejecting non-zero digits past 10 fractional places.
+func ParseScaledE10(raw string) (int64, error) {
+	return parseDecimalScaled(raw, 10, true)
+}
+
+// FormatScaledE10 formats a 1e-10 scaled int64.
+func FormatScaledE10(val int64) string {
+	return FormatDecimalScaled(val, 10)
+}
+
+// RateE10ToE6 rounds a 1e-10 scaled tax rate to 1e-6 using half-up rounding.
+func RateE10ToE6(rateE10 int64) int64 {
+	if rateE10 == 0 {
+		return 0
+	}
+	neg := rateE10 < 0
+	mag := absUint64(rateE10)
+	q := mag / 10_000
+	if mag%10_000 >= 5_000 {
+		q++
+	}
+	if neg {
+		return -int64(q)
+	}
+	return int64(q)
+}
+
+// EffectiveTaxRateE10 returns rateE10 when populated, otherwise scales rateE6 * 10000.
+func EffectiveTaxRateE10(rateE10, rateE6 int64) int64 {
+	if rateE10 != 0 {
+		return rateE10
+	}
+	if rateE6 == 0 {
+		return 0
+	}
+	if rateE6 > math.MaxInt64/10_000 || rateE6 < math.MinInt64/10_000 {
+		return 0
+	}
+	return rateE6 * 10_000
+}
+
+// FormatTaxRate formats a tax rate preserving up to 10 fractional digits while keeping
+// 6-decimal formatting when trailing 4 digits are zero.
+func FormatTaxRate(rateE10, rateE6 int64) string {
+	e10 := EffectiveTaxRateE10(rateE10, rateE6)
+	if e10%10_000 == 0 {
+		return FormatScaledE6(e10 / 10_000)
+	}
+	s := FormatScaledE10(e10)
+	dot := strings.IndexByte(s, '.')
+	if dot < 0 {
+		return s
+	}
+	minLen := dot + 1 + 6
+	end := len(s)
+	for end > minLen && s[end-1] == '0' {
+		end--
+	}
+	return s[:end]
+}
+
+// ScaleMinorToE4Checked converts a minor-unit amount (at minorScale 0..4) into 1e-4 unit-cost precision.
+func ScaleMinorToE4Checked(minor int64, minorScale int) (int64, bool) {
+	if minorScale < 0 {
+		minorScale = 0
+	}
+	if minorScale >= 4 {
+		div := int64(1)
+		for i := 4; i < minorScale; i++ {
+			div *= 10
+		}
+		return minor / div, true
+	}
+	mul := int64(1)
+	for i := minorScale; i < 4; i++ {
+		mul *= 10
+	}
+	if minor > math.MaxInt64/mul || minor < math.MinInt64/mul {
+		return 0, false
+	}
+	return minor * mul, true
 }
 
 // ParseMinor parses a monetary amount into ISO 4217 minor units (scale 0, 2, or 3),
@@ -326,5 +448,20 @@ func CalcTaxMinorChecked(baseMinor, taxRateE6 int64, mode RoundingMode) (int64, 
 	const denom uint64 = 1_000_000
 	neg := (baseMinor < 0) != (taxRateE6 < 0)
 	hi, lo := bits.Mul64(absUint64(baseMinor), absUint64(taxRateE6))
+	return roundDivUint128(hi, lo, denom, neg, mode)
+}
+
+// CalcTaxMinorE10Checked computes round(baseMinor * taxRateE10 / 10_000_000_000),
+// returning false if the rounded result overflows int64.
+func CalcTaxMinorE10Checked(baseMinor, taxRateE10 int64, mode RoundingMode) (int64, bool) {
+	if mode != RoundingHalfEven {
+		mode = RoundingHalfUp
+	}
+	if baseMinor == 0 || taxRateE10 == 0 {
+		return 0, true
+	}
+	const denom uint64 = 10_000_000_000
+	neg := (baseMinor < 0) != (taxRateE10 < 0)
+	hi, lo := bits.Mul64(absUint64(baseMinor), absUint64(taxRateE10))
 	return roundDivUint128(hi, lo, denom, neg, mode)
 }

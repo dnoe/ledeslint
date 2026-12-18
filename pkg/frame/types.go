@@ -12,6 +12,7 @@ const (
 	Dialect98BIV2  Dialect = "ledes_98bi_v2"
 	DialectXML20   Dialect = "ledes_xml_20"
 	DialectXML21   Dialect = "ledes_xml_21"
+	DialectXML22   Dialect = "ledes_xml_22"
 )
 
 // IsTaxInclusiveDialect reports whether the LEDES dialect uses tax-inclusive LINE_ITEM_TOTAL (98BI / 98BI V2).
@@ -136,10 +137,12 @@ type Invoice struct {
 // LineTax captures an individual tax entry on a line item (e.g. GST + QST in LEDES XML).
 type LineTax struct {
 	RateE6     int64  `json:"tax_rate_e6,omitempty"`
+	RateE10    int64  `json:"tax_rate_e10,omitempty"`
 	RateRaw    string `json:"tax_rate_raw,omitempty"`
 	TotalMinor int64  `json:"tax_total_minor,omitempty"`
 	TotalRaw   string `json:"tax_total_raw,omitempty"`
 	Type       string `json:"tax_type,omitempty"`
+	TaxOnTax   bool   `json:"tax_on_tax,omitempty"`
 }
 
 // LineItem represents one fee, expense, or invoice-level adjustment line.
@@ -175,6 +178,7 @@ type LineItem struct {
 	BaseAmountMinor    int64     `json:"base_amount_minor,omitempty"`
 	BaseAmountRaw      string    `json:"base_amount_raw,omitempty"`
 	TaxRateE6          int64     `json:"tax_rate_e6,omitempty"`
+	TaxRateE10         int64     `json:"tax_rate_e10,omitempty"`
 	TaxRateRaw         string    `json:"tax_rate_raw,omitempty"`
 	TaxTotalMinor      int64     `json:"tax_total_minor,omitempty"`
 	TaxTotalRaw        string    `json:"tax_total_raw,omitempty"`

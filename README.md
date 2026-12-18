@@ -97,14 +97,14 @@ ledesconform --base-url https://api.ledeshook.dev --profile all --require-auth
 ## Free Local CLI & GitHub Action (`ledeslint`) vs. Hosted API (`ledeshook.dev`)
 
 - **Open-source & 100% offline (`ledeslint` CLI, GitHub Action & MCP server):**
-  - Dialect detection (`1998B`, `98BI`, `98BI V2`, `XML 2.0`, `XML 2.1`) and XML `<!DOCTYPE>`/`<!ENTITY>` firewall (`pkg/frame`).
+  - Dialect detection (`1998B`, `98BI`, `98BI V2`, `XML 2.0`, `XML 2.1`, `XML 2.2`) and XML `<!DOCTYPE>`/`<!ENTITY>` firewall (`pkg/frame`).
   - Exact `int64`/`math/big.Int` fixed-point decimal math (`ParseScaledE4`, `ParseScaledE6`, `CalcLineTotalMinor`, `CalcTaxMinor`), ISO 4217 minor scales, and `half_up`/`half_even` rounding.
   - BOM stripping, Windows-1252 mojibake transliteration, fixed-column stray-pipe isolation, and lossless dialect formatting.
   - UTBMS task/activity/expense dictionary (`pkg/utbms`), fee/expense cross-contamination checks, and privilege-safe deterministic redaction (`pkg/redact`).
   - Offline CI/CD via `dnoe/ledeslint@v0`, local `ledeslint mcp` stdio JSON-RPC 2.0 server, and `ledesconform --offline` golden fixture suite.
 - **Hosted SaaS API ([`ledeshook.dev`](https://ledeshook.dev), `--api` commands):**
   - Portal-specific Outside Counsel Guidelines (OCG) enforcement profiles (`legaltracker`, `counsellink`, `tymetrix360`, `brightflag`), managed API keys, spend-cap enforcement (`X-Spend-Cap-USD`), `@in.ledeshook.dev` zero-disk SMTP-to-webhook intake, and hosted `/v1/parse`, `/v1/generate`, `/v1/convert` endpoints.
-  - **Pricing:** `$0/mo` Sandbox (50 units/mo); `$19/mo` or `$190/yr` Metered Pro (500 units/mo incl. + `$0.04 -> $0.02 -> $0.01`); `$149/mo` Platform/OEM (10,000 units/mo incl.) — all paid plans include unrestricted multi-tenant SaaS & OEM embedding (`$0/yr` royalties).
+  - **Pricing:** `$0/mo` Sandbox (50 units/mo); `$49/mo` or `$490/yr` Metered Pro (500 units/mo incl. + `$0.04 -> $0.02 -> $0.01`); `$249/mo` or `$2,490/yr` Platform/OEM (10,000 units/mo incl.) — all paid plans include unrestricted multi-tenant SaaS & OEM embedding (`$0/yr` royalties).
 
 ## LEDES & Portal Reference Guides (`ledeshook.dev/docs`)
 

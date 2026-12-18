@@ -261,6 +261,10 @@ func ParsePipeDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Documen
 		startDate   string
 		endDate     string
 		currency    string
+		netRaw      string
+		taxRaw      string
+		headerTax   string
+		taxCurrency string
 		conflictMap map[string]bool
 	}
 	invoiceMap := make(map[invoiceKey]int)
@@ -312,6 +316,41 @@ func ParsePipeDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Documen
 	const maxMultilineJoinLines = 64
 	const maxMultilineRecordBytes = 256 * 1024
 
+	looksLikeRowStart := func(s string) bool {
+		if len(s) < 9 || s[8] != '|' {
+			return false
+		}
+		for i := 0; i < 8; i++ {
+			if s[i] < '0' || s[i] > '9' {
+				return false
+			}
+		}
+		return strings.Count(s, "|") >= 3
+	}
+	isDigits8 := func(s string) bool {
+		if len(s) != 8 {
+			return false
+		}
+		for i := 0; i < 8; i++ {
+			if s[i] < '0' || s[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	isPosInt := func(s string) bool {
+		if s == "" {
+			return false
+		}
+		for i := 0; i < len(s); i++ {
+			if s[i] < '0' || s[i] > '9' {
+				return false
+			}
+		}
+		n, err := strconv.Atoi(s)
+		return err == nil && n > 0
+	}
+
 	for ln, ok := nextPhysicalLine(); ok; ln, ok = nextPhysicalLine() {
 		trimmed := strings.TrimSpace(ln.text)
 		if trimmed == "" {
@@ -321,13 +360,18 @@ func ParsePipeDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Documen
 		if totalLineItems > maxLines {
 			return nil, fmt.Errorf("%w: line item count exceeds maximum (%d)", ErrPayloadTooLarge, maxLines)
 		}
-		if !strings.HasSuffix(trimmed, "[]") {
+		if !strings.HasSuffix(trimmed, "[]") || strings.Count(trimmed, "|") < expectedCols-1 {
 			var acc strings.Builder
 			acc.Grow(len(trimmed) + 128)
 			acc.WriteString(trimmed)
 			joined := 1
-			terminated := false
+			terminated := strings.HasSuffix(trimmed, "[]")
 			for joined < maxMultilineJoinLines && acc.Len() < maxMultilineRecordBytes {
+				curAcc := acc.String()
+				if strings.HasSuffix(curAcc, "[]") && strings.Count(curAcc, "|") >= expectedCols-1 {
+					terminated = true
+					break
+				}
 				nxt, hasNext := nextPhysicalLine()
 				if !hasNext {
 					break
@@ -336,20 +380,22 @@ func ParsePipeDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Documen
 				if nxtTrimmed == "" {
 					continue
 				}
-				// If the current line already looks like a complete row that forgot `[]`
-				// and the next line is also a complete `[]`-terminated row, do not merge them.
-				if strings.HasSuffix(nxtTrimmed, "[]") &&
-					strings.Count(acc.String(), "|") >= expectedCols-1 &&
-					strings.Count(nxtTrimmed, "|") >= expectedCols-1 {
+				// Stop joining before swallowing a subsequent LEDES row:
+				// either acc already has enough columns and nxt starts a new row / is a complete row,
+				// or acc is a genuinely short row and nxt clearly starts a new YYYYMMDD| row.
+				if (strings.Count(curAcc, "|") >= expectedCols-1 &&
+					(looksLikeRowStart(nxtTrimmed) || (strings.HasSuffix(nxtTrimmed, "[]") && strings.Count(nxtTrimmed, "|") >= expectedCols-1))) ||
+					(!strings.HasSuffix(curAcc, "[]") && looksLikeRowStart(nxtTrimmed)) {
 					nxtCopy := nxt
 					pushback = &nxtCopy
 					break
 				}
+				// Strip an embedded "[]" only if it wasn't at the end of a complete row, wait: preserve content inside description
 				acc.WriteByte(' ')
 				acc.WriteString(nxtTrimmed)
 				joined++
-				if strings.HasSuffix(nxtTrimmed, "[]") {
-					terminated = true
+				terminated = strings.HasSuffix(nxtTrimmed, "[]")
+				if terminated && strings.Count(acc.String(), "|") >= expectedCols-1 {
 					break
 				}
 			}
@@ -387,6 +433,38 @@ func ParsePipeDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Documen
 			if tailCols >= 0 && len(fields) > descIdx+tailCols {
 				// Anchor columns before descIdx and trailing tailCols columns to isolate stray pipes inside LINE_ITEM_DESCRIPTION.
 				midEnd := len(fields) - tailCols
+				invDateAnchor := strings.TrimSpace(fields[0])
+				lineNumAnchor := strings.TrimSpace(fields[8])
+				typeAnchor := strings.ToUpper(strings.TrimSpace(fields[9]))
+				lineTotalAnchor := strings.TrimSpace(fields[12])
+				lineDateAnchor := strings.TrimSpace(fields[13])
+				rateAnchor := strings.TrimSpace(fields[midEnd+1])
+
+				anchorsValid := (invDateAnchor == "" || isDigits8(invDateAnchor)) &&
+					(lineNumAnchor == "" || isPosInt(lineNumAnchor)) &&
+					(typeAnchor == "" || typeAnchor == "F" || typeAnchor == "E" || typeAnchor == "IF" || typeAnchor == "IE") &&
+					(lineDateAnchor == "" || isDigits8(lineDateAnchor))
+				if anchorsValid && lineTotalAnchor != "" {
+					if _, err := ParseDecimalScaled(lineTotalAnchor, 4); err != nil {
+						anchorsValid = false
+					}
+				}
+				if anchorsValid && rateAnchor != "" {
+					if _, err := ParseScaledE4(rateAnchor); err != nil {
+						anchorsValid = false
+					}
+				}
+
+				if !anchorsValid {
+					doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+						Severity: "error",
+						Code:     "ERR_ROW_TOO_MANY_COLUMNS",
+						Line:     ln.lineNum,
+						Message:  fmt.Sprintf("line %d has %d columns, expected %d (unescaped '|' outside LINE_ITEM_DESCRIPTION shifted anchor columns)", ln.lineNum, len(fields), expectedCols),
+					})
+					continue
+				}
+
 				// Column offset of the first stray pipe inside LINE_ITEM_DESCRIPTION (after descIdx's first segment)
 				colOffset := 1
 				for f := 0; f <= descIdx; f++ {
@@ -430,6 +508,15 @@ func ParsePipeDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Documen
 		invNum := get("INVOICE_NUMBER")
 		requireNonEmpty(ln.lineNum, "INVOICE_NUMBER", invNum)
 		rawCurrency := strings.ToUpper(get("INVOICE_CURRENCY"))
+		if rawCurrency != "" && !IsValidISOCurrency(rawCurrency) {
+			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+				Severity: "error",
+				Code:     "ERR_INVALID_CURRENCY",
+				Line:     ln.lineNum,
+				Field:    "INVOICE_CURRENCY",
+				Message:  fmt.Sprintf("invalid ISO 4217 INVOICE_CURRENCY %q at line %d", previewDiagStr(rawCurrency), ln.lineNum),
+			})
+		}
 		currency := rawCurrency
 		if currency == "" {
 			currency = "USD"
@@ -509,6 +596,15 @@ func ParsePipeDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Documen
 			invTaxCur := strings.ToUpper(get("INVOICE_TAX_CURRENCY"))
 			taxCurScale := minorScale
 			if invTaxCur != "" {
+				if !IsValidISOCurrency(invTaxCur) {
+					doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+						Severity: "error",
+						Code:     "ERR_INVALID_CURRENCY",
+						Line:     ln.lineNum,
+						Field:    "INVOICE_TAX_CURRENCY",
+						Message:  fmt.Sprintf("invalid ISO 4217 INVOICE_TAX_CURRENCY %q at line %d", previewDiagStr(invTaxCur), ln.lineNum),
+					})
+				}
 				taxCurScale = CurrencyMinorScale(invTaxCur)
 			}
 			repHeaderTaxRaw := get("INVOICE_REPORTED_TAX_TOTAL")
@@ -580,6 +676,10 @@ func ParsePipeDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Documen
 				startDate:   startNorm,
 				endDate:     endNorm,
 				currency:    rawCurrency,
+				netRaw:      netRaw,
+				taxRaw:      taxRaw,
+				headerTax:   repHeaderTaxRaw,
+				taxCurrency: invTaxCur,
 				conflictMap: make(map[string]bool),
 			}
 			seenLineNums[invIdx] = make(map[int]bool)
@@ -617,15 +717,114 @@ func ParsePipeDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Documen
 				})
 			}
 			checkConsistent("INVOICE_DATE", snap.invDate, invDateNorm)
-			rowStart := strings.TrimSpace(get("BILLING_START_DATE"))
-			if rowStart != "" {
-				checkConsistent("BILLING_START_DATE", snap.startDate, NormalizeDate(rowStart))
+			rowStartNorm := checkDateField(ln.lineNum, "BILLING_START_DATE", get("BILLING_START_DATE"))
+			if rowStartNorm != "" {
+				if snap.startDate == "" {
+					snap.startDate = rowStartNorm
+					doc.Invoices[invIdx].BillingStartDate = rowStartNorm
+				} else {
+					checkConsistent("BILLING_START_DATE", snap.startDate, rowStartNorm)
+				}
 			}
-			rowEnd := strings.TrimSpace(get("BILLING_END_DATE"))
-			if rowEnd != "" {
-				checkConsistent("BILLING_END_DATE", snap.endDate, NormalizeDate(rowEnd))
+			rowEndNorm := checkDateField(ln.lineNum, "BILLING_END_DATE", get("BILLING_END_DATE"))
+			if rowEndNorm != "" {
+				if snap.endDate == "" {
+					snap.endDate = rowEndNorm
+					doc.Invoices[invIdx].BillingEndDate = rowEndNorm
+				} else {
+					checkConsistent("BILLING_END_DATE", snap.endDate, rowEndNorm)
+				}
 			}
-			checkConsistent("INVOICE_CURRENCY", snap.currency, rawCurrency)
+			if rawCurrency != "" {
+				if snap.currency == "" {
+					snap.currency = rawCurrency
+				} else {
+					checkConsistent("INVOICE_CURRENCY", snap.currency, rawCurrency)
+				}
+			}
+
+			rowNetRaw := get("INVOICE_NET_TOTAL")
+			if rowNetRaw != "" {
+				rowNetMinor, nErr := ParseMinor(rowNetRaw, doc.Invoices[invIdx].MinorScale)
+				if nErr != nil {
+					doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+						Severity: "error",
+						Code:     "ERR_INVALID_DECIMAL",
+						Line:     ln.lineNum,
+						Field:    "INVOICE_NET_TOTAL",
+						Message:  fmt.Sprintf("invalid INVOICE_NET_TOTAL %q: %v", previewDiagStr(rowNetRaw), nErr),
+					})
+				} else if snap.netRaw == "" {
+					snap.netRaw = rowNetRaw
+					doc.Invoices[invIdx].ReportedNetTotalRaw = rowNetRaw
+					doc.Invoices[invIdx].ReportedNetTotalMinor = rowNetMinor
+				} else if rowNetMinor != doc.Invoices[invIdx].ReportedNetTotalMinor {
+					checkConsistent("INVOICE_NET_TOTAL", snap.netRaw, rowNetRaw)
+				}
+			}
+
+			rowTaxRaw := get("INVOICE_TAX_TOTAL")
+			if rowTaxRaw != "" {
+				rowTaxMinor, txErr := ParseMinor(rowTaxRaw, doc.Invoices[invIdx].MinorScale)
+				if txErr != nil {
+					doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+						Severity: "error",
+						Code:     "ERR_INVALID_DECIMAL",
+						Line:     ln.lineNum,
+						Field:    "INVOICE_TAX_TOTAL",
+						Message:  fmt.Sprintf("invalid INVOICE_TAX_TOTAL %q: %v", previewDiagStr(rowTaxRaw), txErr),
+					})
+				} else if snap.taxRaw == "" {
+					snap.taxRaw = rowTaxRaw
+					doc.Invoices[invIdx].ReportedTaxTotalRaw = rowTaxRaw
+					doc.Invoices[invIdx].ReportedTaxTotalMinor = rowTaxMinor
+				} else if rowTaxMinor != doc.Invoices[invIdx].ReportedTaxTotalMinor {
+					checkConsistent("INVOICE_TAX_TOTAL", snap.taxRaw, rowTaxRaw)
+				}
+			}
+
+			rowTaxCur := strings.ToUpper(get("INVOICE_TAX_CURRENCY"))
+			rowTaxCurScale := doc.Invoices[invIdx].MinorScale
+			if rowTaxCur != "" {
+				if !IsValidISOCurrency(rowTaxCur) {
+					doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+						Severity: "error",
+						Code:     "ERR_INVALID_CURRENCY",
+						Line:     ln.lineNum,
+						Field:    "INVOICE_TAX_CURRENCY",
+						Message:  fmt.Sprintf("invalid ISO 4217 INVOICE_TAX_CURRENCY %q at line %d", previewDiagStr(rowTaxCur), ln.lineNum),
+					})
+				}
+				rowTaxCurScale = CurrencyMinorScale(rowTaxCur)
+				if snap.taxCurrency == "" {
+					snap.taxCurrency = rowTaxCur
+					doc.Invoices[invIdx].InvoiceTaxCurrency = rowTaxCur
+				} else {
+					checkConsistent("INVOICE_TAX_CURRENCY", snap.taxCurrency, rowTaxCur)
+				}
+			} else if doc.Invoices[invIdx].InvoiceTaxCurrency != "" {
+				rowTaxCurScale = CurrencyMinorScale(doc.Invoices[invIdx].InvoiceTaxCurrency)
+			}
+
+			rowHdrTaxRaw := get("INVOICE_REPORTED_TAX_TOTAL")
+			if rowHdrTaxRaw != "" {
+				rowHdrTaxMinor, rtxErr := ParseMinor(rowHdrTaxRaw, rowTaxCurScale)
+				if rtxErr != nil {
+					doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+						Severity: "error",
+						Code:     "ERR_INVALID_DECIMAL",
+						Line:     ln.lineNum,
+						Field:    "INVOICE_REPORTED_TAX_TOTAL",
+						Message:  fmt.Sprintf("invalid INVOICE_REPORTED_TAX_TOTAL %q: %v", previewDiagStr(rowHdrTaxRaw), rtxErr),
+					})
+				} else if snap.headerTax == "" {
+					snap.headerTax = rowHdrTaxRaw
+					doc.Invoices[invIdx].ReportedHeaderTaxRaw = rowHdrTaxRaw
+					doc.Invoices[invIdx].ReportedHeaderTaxMinor = rowHdrTaxMinor
+				} else if rowHdrTaxMinor != doc.Invoices[invIdx].ReportedHeaderTaxMinor {
+					checkConsistent("INVOICE_REPORTED_TAX_TOTAL", snap.headerTax, rowHdrTaxRaw)
+				}
+			}
 		}
 
 		curInv := &doc.Invoices[invIdx]
@@ -751,11 +950,11 @@ func ParsePipeDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Documen
 			}
 		}
 
-		var taxRateE6, taxTotMinor int64
+		var taxRateE6, taxRateE10, taxTotMinor int64
 		taxRateRaw := get("LINE_ITEM_TAX_RATE")
 		if taxRateRaw != "" {
 			var trErr error
-			taxRateE6, trErr = ParseScaledE6(taxRateRaw)
+			taxRateE10, trErr = ParseScaledE10(taxRateRaw)
 			if trErr != nil {
 				doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
 					Severity: "error",
@@ -764,6 +963,8 @@ func ParsePipeDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Documen
 					Field:    "LINE_ITEM_TAX_RATE",
 					Message:  fmt.Sprintf("invalid LINE_ITEM_TAX_RATE %q: %v", previewDiagStr(taxRateRaw), trErr),
 				})
+			} else {
+				taxRateE6 = RateE10ToE6(taxRateE10)
 			}
 		}
 		taxTotRaw := get("LINE_ITEM_TAX_TOTAL")
@@ -840,6 +1041,7 @@ func ParsePipeDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Documen
 			Description:        get("LINE_ITEM_DESCRIPTION"),
 			DescColOffset:      descColOffset,
 			TaxRateE6:          taxRateE6,
+			TaxRateE10:         taxRateE10,
 			TaxRateRaw:         taxRateRaw,
 			TaxTotalMinor:      taxTotMinor,
 			TaxTotalRaw:        taxTotRaw,
@@ -923,10 +1125,7 @@ func FormatPipeDocument(doc *Document, target Dialect) ([]byte, error) {
 	needsSanitize := func(s string) bool {
 		for i := 0; i < len(s); i++ {
 			b := s[i]
-			if b == 0 || b == '|' || b == '\r' || b == '\n' || (b == '[' && i+1 < len(s) && s[i+1] == ']') {
-				return true
-			}
-			if target == Dialect1998B && b >= 0x80 {
+			if b == 0 || b == '|' || b == '\r' || b == '\n' || b >= 0x80 || (b == '[' && i+1 < len(s) && s[i+1] == ']') {
 				return true
 			}
 		}
@@ -946,10 +1145,8 @@ func FormatPipeDocument(doc *Document, target Dialect) ([]byte, error) {
 		for strings.Contains(trimmed, "[]") {
 			trimmed = strings.ReplaceAll(trimmed, "[]", "")
 		}
-		if target == Dialect1998B {
-			cleaned, _, _, _ := ScanAndRepairEncoding([]byte(trimmed), true)
-			trimmed = string(cleaned)
-		}
+		cleaned, _, _, _ := ScanAndRepairEncoding([]byte(trimmed), true)
+		trimmed = string(cleaned)
 		buf.WriteString(strings.TrimSpace(trimmed))
 	}
 
@@ -1044,10 +1241,18 @@ func FormatPipeDocument(doc *Document, target Dialect) ([]byte, error) {
 				lineNum = idx + 1
 			}
 			unitsStr := li.UnitsRaw
+			rateStr := li.RateRaw
+			if strings.EqualFold(li.ChargeType, "F") && li.UnitsE4 == 0 && li.RateE4 == 0 && (li.BaseAmountRaw != "" || li.BaseAmountMinor != 0) {
+				unitsStr = "1.0000"
+				if rE4, ok := ScaleMinorToE4Checked(li.BaseAmountMinor, ms); ok {
+					rateStr = FormatScaledE4(rE4)
+				} else {
+					rateStr = FormatMinor(li.BaseAmountMinor, ms)
+				}
+			}
 			if unitsStr == "" {
 				unitsStr = FormatScaledE4(li.UnitsE4)
 			}
-			rateStr := li.RateRaw
 			if rateStr == "" {
 				rateStr = FormatScaledE4(li.RateE4)
 			}
@@ -1134,12 +1339,12 @@ func FormatPipeDocument(doc *Document, target Dialect) ([]byte, error) {
 				writeCol(false, inv.ClientPostcode)
 				writeCol(false, inv.ClientCountry)
 				taxRateStr := li.TaxRateRaw
-				if taxRateStr == "" && li.TaxRateE6 != 0 {
-					taxRateStr = FormatScaledE6(li.TaxRateE6)
+				if taxRateStr == "" && (li.TaxRateE10 != 0 || li.TaxRateE6 != 0) {
+					taxRateStr = FormatTaxRate(li.TaxRateE10, li.TaxRateE6)
 				}
 				writeCol(false, taxRateStr)
 				taxTotStr := li.TaxTotalRaw
-				if taxTotStr == "" && (li.TaxTotalMinor != 0 || li.TaxRateE6 != 0) {
+				if taxTotStr == "" && (li.TaxTotalMinor != 0 || li.TaxRateE10 != 0 || li.TaxRateE6 != 0) {
 					taxTotStr = FormatMinor(li.TaxTotalMinor, ms)
 				}
 				writeCol(false, taxTotStr)

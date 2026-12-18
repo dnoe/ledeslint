@@ -25,7 +25,7 @@ func Parse(raw []byte, opts ParseOptions) (*Document, error) {
 	switch dialect {
 	case Dialect1998B, Dialect98BI, Dialect98BIV2:
 		return ParsePipeDocument(raw, dialect, opts)
-	case DialectXML20, DialectXML21:
+	case DialectXML20, DialectXML21, DialectXML22:
 		return ParseXMLDocument(raw, dialect, opts)
 	default:
 		return nil, ErrUnknownDialect
@@ -43,7 +43,7 @@ func Format(doc *Document, target Dialect) ([]byte, error) {
 	switch target {
 	case Dialect1998B, Dialect98BI, Dialect98BIV2:
 		return FormatPipeDocument(doc, target)
-	case DialectXML20, DialectXML21:
+	case DialectXML20, DialectXML21, DialectXML22:
 		return FormatXMLDocument(doc, target)
 	default:
 		return nil, fmt.Errorf("unsupported target dialect %q", target)

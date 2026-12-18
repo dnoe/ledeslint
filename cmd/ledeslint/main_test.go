@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -179,5 +181,91 @@ func TestConvertJSONExtractionAndMCPProfileRounding(t *testing.T) {
 	oversize := strings.Repeat("A", maxMCPMessageBytes+32) + "\n"
 	if _, _, err := readMCPMessage(bufio.NewReaderSize(strings.NewReader(oversize), 64*1024)); err == nil {
 		t.Fatalf("expected readMCPMessage to reject oversized unbounded line")
+	}
+}
+
+func TestCLITrailingFlagsStrictErrorsAndProfileParity(t *testing.T) {
+	tmpDir := t.TempDir()
+	inPath := filepath.Join(tmpDir, "invoice.txt")
+	outPath := filepath.Join(tmpDir, "out.xml")
+	if err := os.WriteFile(inPath, []byte(valid1998B), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Trailing -o after positional [file] must write to outPath instead of stdout.
+	var out, errBuf bytes.Buffer
+	code := run([]string{"fmt", "--target", "xml21", inPath, "-o", outPath}, strings.NewReader(""), &out, &errBuf, nil)
+	if code != 0 || out.Len() != 0 {
+		t.Fatalf("fmt with trailing -o failed: code=%d stdout=%q stderr=%q", code, out.String(), errBuf.String())
+	}
+	b, err := os.ReadFile(outPath)
+	if err != nil || !strings.Contains(string(b), "<ledesxmlebilling2.1") {
+		t.Fatalf("expected XML 2.1 in %s, got err=%v content=%q", outPath, err, string(b))
+	}
+
+	// Multi-file check runs all supplied files and aggregates exit status.
+	badPath := filepath.Join(tmpDir, "bad.txt")
+	badRow := valid1998B[:len(valid1998B)-3] // strip trailing []
+	if err := os.WriteFile(badPath, []byte(badRow), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"check", inPath, badPath}, strings.NewReader(""), &out, &errBuf, nil)
+	if code != 1 || !strings.Contains(out.String(), inPath) || !strings.Contains(out.String(), badPath) {
+		t.Fatalf("multi-file check failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	// Extra positional argument in fmt must return exit 2.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"fmt", inPath, badPath}, strings.NewReader(""), &out, &errBuf, nil); code != 2 {
+		t.Fatalf("expected exit 2 on extra fmt positional arg, got %d", code)
+	}
+
+	// Invalid --repair token must return exit 2.
+	if code := run([]string{"check", "--repair", "mojibak"}, strings.NewReader(valid1998B), &out, &errBuf, nil); code != 2 {
+		t.Fatalf("expected exit 2 on invalid --repair, got %d", code)
+	}
+
+	// fmt and redact must fail with exit 1 on parse errors unless --force is set.
+	if code := run([]string{"fmt"}, strings.NewReader(badRow), &out, &errBuf, nil); code != 1 {
+		t.Fatalf("expected fmt to exit 1 on parse error, got %d", code)
+	}
+	if code := run([]string{"redact", "--salt", "s"}, strings.NewReader(badRow), &out, &errBuf, nil); code != 1 {
+		t.Fatalf("expected redact to exit 1 on parse error, got %d", code)
+	}
+
+	// Hosted API 200 with valid:false -> exit 1; 400 error body -> stderr only (not stdout).
+	srvErr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "convert") {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte(`{"error":"bad input"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"valid":false,"errors_count":1}`))
+	}))
+	defer srvErr.Close()
+	t.Setenv("LEDESHOOK_API_KEY", "lds_test_123")
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"parse", "--api", "--endpoint", srvErr.URL}, strings.NewReader(valid1998B), &out, &errBuf, srvErr.Client()); code != 1 {
+		t.Fatalf("expected parse --api valid:false to exit 1, got %d", code)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"convert", "--api", "--endpoint", srvErr.URL}, strings.NewReader(valid1998B), &out, &errBuf, srvErr.Client()); code != 1 || out.Len() != 0 || !strings.Contains(errBuf.String(), "bad input") {
+		t.Fatalf("expected convert 422 on stderr with empty stdout, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	// CLI profile parity: tymetrix360 warns on LINE_ITEM_DATE outside period (exit 0), legaltracker accepts -1.0000 IF units.
+	outOfPeriod := "LEDES1998B[]\n" +
+		"INVOICE_DATE|INVOICE_NUMBER|CLIENT_ID|LAW_FIRM_MATTER_ID|INVOICE_TOTAL|BILLING_START_DATE|BILLING_END_DATE|INVOICE_DESCRIPTION|LINE_ITEM_NUMBER|EXP/FEE/INV_ADJ_TYPE|LINE_ITEM_NUMBER_OF_UNITS|LINE_ITEM_ADJUSTMENT_AMOUNT|LINE_ITEM_TOTAL|LINE_ITEM_DATE|LINE_ITEM_TASK_CODE|LINE_ITEM_EXPENSE_CODE|LINE_ITEM_ACTIVITY_CODE|TIMEKEEPER_ID|LINE_ITEM_DESCRIPTION|LAW_FIRM_ID|LINE_ITEM_UNIT_COST|TIMEKEEPER_NAME|TIMEKEEPER_CLASSIFICATION|CLIENT_MATTER_ID[]\n" +
+		"20261130|INV-1|CL-1|M-1|500.00|20261101|20261130|Desc|1|F|1.0000|0.00|500.00|20261015|L310||A103|TK-1|Draft work item for matter.|LF-1|500.0000|J. Vance|PT|CM-1[]\n"
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"check", "--profile=tymetrix360", "--json"}, strings.NewReader(outOfPeriod), &out, &errBuf, nil); code != 0 || !strings.Contains(out.String(), `"severity":"warning"`) {
+		t.Fatalf("expected tymetrix360 WarnDatePeriod warning (exit 0), got code=%d out=%q", code, out.String())
 	}
 }

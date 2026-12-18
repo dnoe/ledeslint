@@ -23,12 +23,17 @@ func DetectDialect(raw []byte) (Dialect, error) {
 		}
 		rootTag, rootAttrs := extractXMLRootTag(trimmed)
 		switch rootTag {
+		case "ledesxmlebilling2.2", "ledesxml2.2":
+			return DialectXML22, nil
 		case "ledesxmlebilling2.1", "ledesxml2.1":
 			return DialectXML21, nil
 		case "ledesxmlebilling2.0", "ledesxml2.0":
 			return DialectXML20, nil
 		case "ledesxmlebilling", "ledesxml", "ledesxm":
 			lowerAttrs := strings.ToLower(rootAttrs)
+			if strings.Contains(lowerAttrs, "2.2") || strings.Contains(lowerAttrs, "ledes22") {
+				return DialectXML22, nil
+			}
 			if strings.Contains(lowerAttrs, "2.1") || strings.Contains(lowerAttrs, "ledes21") {
 				return DialectXML21, nil
 			}
@@ -37,6 +42,9 @@ func DetectDialect(raw []byte) (Dialect, error) {
 				head = head[:4096]
 			}
 			lowerHead := strings.ToLower(string(head))
+			if strings.Contains(lowerHead, "<tax_tier_detail") || strings.Contains(lowerHead, "<fee_item_disc_cred") || strings.Contains(lowerHead, "<expense_item_disc_cred") {
+				return DialectXML22, nil
+			}
 			if strings.Contains(lowerHead, "<regulatory_statement") || strings.Contains(lowerHead, "<extend_header") {
 				return DialectXML21, nil
 			}

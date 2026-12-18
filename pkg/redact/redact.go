@@ -1,6 +1,7 @@
 package redact
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"regexp"
@@ -16,10 +17,20 @@ type Options struct {
 	Salt string
 }
 
+// NewRandomSalt returns a 128-bit hex salt for single-run redaction when no explicit salt is provided.
+func NewRandomSalt() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return "ephemeral-salt"
+}
+
 var (
-	subTimePattern = regexp.MustCompile(`(?i)^\(\s*\d+(?:\.\d+)?(?:\s*(?:hrs?|hours?|h))?\s*\)`)
-	actionVerbs    = []string{"Draft", "Analyze", "Prepare", "Evaluate", "Revise", "Examine", "Compile", "Assess"}
-	neutralWords   = []string{"matter", "record", "filing", "clause", "issue", "section", "document", "motion", "brief", "schedule", "notice", "memorandum", "submission", "counsel", "evidence", "protocol"}
+	subTimePrefixPattern = regexp.MustCompile(`(?i)^\(\s*(?:\d+\.\d+|\.\d+|\d+(?:\.\d+)?\s*(?:hrs?|hours?|h))\s*\)`)
+	subTimeExactPattern  = regexp.MustCompile(`(?i)^\(\s*(?:\d+\.\d+|\.\d+|\d+(?:\.\d+)?\s*(?:hrs?|hours?|h))\s*\)$`)
+	actionVerbs          = []string{"Draft", "Analyze", "Prepare", "Evaluate", "Revise", "Examine", "Compile", "Assess"}
+	neutralWords         = []string{"matter", "record", "filing", "clause", "issue", "section", "document", "motion", "brief", "schedule", "notice", "memorandum", "submission", "counsel", "evidence", "protocol"}
 )
 
 var vagueStopPhrases = map[string]bool{
@@ -76,7 +87,7 @@ func RedactNarrative(salt, desc string) string {
 	i := 0
 	for i < len(desc) {
 		ch := desc[i]
-		if ch == ' ' || ch == '\t' {
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
 			out.WriteByte(ch)
 			i++
 			continue
@@ -91,9 +102,9 @@ func RedactNarrative(salt, desc string) string {
 		}
 
 		if ch == '(' {
-			if loc := subTimePattern.FindStringIndex(desc[i:]); loc != nil && loc[0] == 0 {
+			if loc := subTimePrefixPattern.FindStringIndex(desc[i:]); loc != nil && loc[0] == 0 {
 				end := i + loc[1]
-				if end == len(desc) || desc[end] == ' ' || desc[end] == '\t' || desc[end] == ';' || desc[end] == '.' || desc[end] == ',' {
+				if end == len(desc) || desc[end] == ' ' || desc[end] == '\t' || desc[end] == '\n' || desc[end] == '\r' || desc[end] == ';' || desc[end] == '.' || desc[end] == ',' {
 					out.WriteString(desc[i:end])
 					i = end
 					continue
@@ -103,7 +114,7 @@ func RedactNarrative(salt, desc string) string {
 
 		// Read contiguous non-whitespace token up to whitespace or internal ';' delimiter
 		j := i
-		for j < len(desc) && desc[j] != ' ' && desc[j] != '\t' && desc[j] != ';' {
+		for j < len(desc) && desc[j] != ' ' && desc[j] != '\t' && desc[j] != '\n' && desc[j] != '\r' && desc[j] != ';' {
 			j++
 		}
 		tok := desc[i:j]
@@ -131,7 +142,7 @@ func RedactNarrative(salt, desc string) string {
 		}
 
 		// Preserve (0.x) sub-time markers verbatim
-		if subTimePattern.MatchString(core) {
+		if subTimeExactPattern.MatchString(core) {
 			out.WriteString(core)
 			out.WriteString(trail)
 			if strings.ContainsAny(trail, ";.") {
@@ -206,6 +217,9 @@ func RedactDocument(doc *frame.Document, opts Options) *frame.Document {
 	if doc == nil {
 		return nil
 	}
+	if opts.Salt == "" {
+		opts.Salt = NewRandomSalt()
+	}
 	cp := *doc
 	cp.Invoices = make([]frame.Invoice, len(doc.Invoices))
 	for i, inv := range doc.Invoices {
@@ -257,6 +271,9 @@ func RedactDocument(doc *frame.Document, opts Options) *frame.Document {
 			rInv.ExtendHeaders = make([]frame.ExtendHeader, len(inv.ExtendHeaders))
 			for idx, eh := range inv.ExtendHeaders {
 				rEh := eh
+				rEh.Vendor = maskID(opts.Salt, "ext_vendor", "VND", eh.Vendor)
+				rEh.App = maskID(opts.Salt, "ext_app", "APP", eh.App)
+				rEh.Name = maskID(opts.Salt, "ext_name", "KEY", eh.Name)
 				rEh.Value = maskID(opts.Salt, "ext_val", "VAL", eh.Value)
 				rInv.ExtendHeaders[idx] = rEh
 			}
@@ -288,6 +305,9 @@ func RedactDocument(doc *frame.Document, opts Options) *frame.Document {
 
 // Redact parses raw LEDES bytes, redacts privileged fields, and serializes back to the original dialect.
 func Redact(raw []byte, opts Options) ([]byte, error) {
+	if opts.Salt == "" {
+		opts.Salt = NewRandomSalt()
+	}
 	doc, err := frame.Parse(raw, frame.ParseOptions{
 		RepairMojibake: false,
 		RepairPipes:    false,
