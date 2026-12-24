@@ -147,7 +147,7 @@ func ValidateMath(doc *Document, rounding RoundingMode) []Diagnostic {
 			}
 			var lineNet int64
 			var netOK bool
-			if strings.EqualFold(li.ChargeType, "F") && li.UnitsE4 == 0 && li.RateE4 == 0 && (li.BaseAmountRaw != "" || li.BaseAmountMinor != 0) {
+			if strings.EqualFold(li.ChargeType, "F") && li.RateE4 == 0 && (li.BaseAmountRaw != "" || li.BaseAmountMinor != 0) {
 				lineNet, netOK = AddInt64Checked(li.BaseAmountMinor, li.AdjustmentMinor)
 			} else {
 				lineNet, netOK = CalcLineTotalMinorChecked(li.UnitsE4, li.RateE4, li.AdjustmentMinor, ms, rounding)
@@ -181,18 +181,28 @@ func ValidateMath(doc *Document, rounding RoundingMode) []Diagnostic {
 			}
 
 			if expectedLineTotal != li.ReportedTotalMinor {
-				diff := li.ReportedTotalMinor - expectedLineTotal
-				diags = append(diags, Diagnostic{
-					Severity: "error",
-					Code:     "ERR_LINE_MATH_MISMATCH",
-					Line:     lineNo,
-					Field:    "LINE_ITEM_TOTAL",
-					Message: fmt.Sprintf("line %d (%s): computed %s != reported %s (delta %s %s)",
-						li.LineNumber, cur,
-						FormatMinor(expectedLineTotal, ms),
-						FormatMinor(li.ReportedTotalMinor, ms),
-						FormatMinor(diff, ms), cur),
-				})
+				diff, diffOK := SubInt64Checked(li.ReportedTotalMinor, expectedLineTotal)
+				if !diffOK {
+					diags = append(diags, Diagnostic{
+						Severity: "error",
+						Code:     "ERR_DECIMAL_OVERFLOW",
+						Line:     lineNo,
+						Field:    "LINE_ITEM_TOTAL",
+						Message:  fmt.Sprintf("line %d total delta overflows int64", li.LineNumber),
+					})
+				} else {
+					diags = append(diags, Diagnostic{
+						Severity: "error",
+						Code:     "ERR_LINE_MATH_MISMATCH",
+						Line:     lineNo,
+						Field:    "LINE_ITEM_TOTAL",
+						Message: fmt.Sprintf("line %d (%s): computed %s != reported %s (delta %s %s)",
+							li.LineNumber, cur,
+							FormatMinor(expectedLineTotal, ms),
+							FormatMinor(li.ReportedTotalMinor, ms),
+							FormatMinor(diff, ms), cur),
+					})
+				}
 			}
 
 			// Tax base for line tax is pre-tax net (round(units * rate) + adj).
@@ -249,6 +259,16 @@ func ValidateMath(doc *Document, rounding RoundingMode) []Diagnostic {
 									FormatMinor(lt.TotalMinor, ms)),
 							})
 						}
+					} else if lt.TotalMinor != 0 {
+						diags = append(diags, Diagnostic{
+							Severity: "error",
+							Code:     "ERR_LINE_TAX_MISMATCH",
+							Line:     lineNo,
+							Field:    "LINE_ITEM_TAX_TOTAL",
+							Message: fmt.Sprintf("line %d (%s) tax %s: non-zero tax %s reported with 0 tax rate",
+								li.LineNumber, cur, lt.Type,
+								FormatMinor(lt.TotalMinor, ms)),
+						})
 					}
 					var addOK bool
 					subTaxSum, addOK = AddInt64Checked(subTaxSum, lt.TotalMinor)
@@ -332,8 +352,18 @@ func ValidateMath(doc *Document, rounding RoundingMode) []Diagnostic {
 				}
 			}
 
-			computedNetSum, _ = AddInt64Checked(computedNetSum, lineReportedNet)
-			computedTaxSum, _ = AddInt64Checked(computedTaxSum, li.TaxTotalMinor)
+			var netAddOK, taxAddOK bool
+			computedNetSum, netAddOK = AddInt64Checked(computedNetSum, lineReportedNet)
+			computedTaxSum, taxAddOK = AddInt64Checked(computedTaxSum, li.TaxTotalMinor)
+			if !netAddOK || !taxAddOK {
+				diags = append(diags, Diagnostic{
+					Severity: "error",
+					Code:     "ERR_DECIMAL_OVERFLOW",
+					Line:     lineNo,
+					Field:    "INVOICE_TOTAL",
+					Message:  fmt.Sprintf("invoice %s cumulative sum overflows int64", inv.InvoiceNumber),
+				})
+			}
 		}
 
 		// Reconcile against invoice ComputedNetMinor / ComputedTaxMinor (also includes header-level XML <tax> if any).

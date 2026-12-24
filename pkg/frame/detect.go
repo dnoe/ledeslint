@@ -37,11 +37,7 @@ func DetectDialect(raw []byte) (Dialect, error) {
 			if strings.Contains(lowerAttrs, "2.1") || strings.Contains(lowerAttrs, "ledes21") {
 				return DialectXML21, nil
 			}
-			head := trimmed
-			if len(head) > 4096 {
-				head = head[:4096]
-			}
-			lowerHead := strings.ToLower(string(head))
+			lowerHead := strings.ToLower(string(trimmed))
 			if strings.Contains(lowerHead, "<tax_tier_detail") || strings.Contains(lowerHead, "<fee_item_disc_cred") || strings.Contains(lowerHead, "<expense_item_disc_cred") {
 				return DialectXML22, nil
 			}

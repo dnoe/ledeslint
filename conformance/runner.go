@@ -457,6 +457,15 @@ func Run(ctx context.Context, cfg Config) (*SuiteReport, error) {
 	return rep, nil
 }
 
+func isLoopbackURLHost(host string) bool {
+	h := strings.TrimSpace(host)
+	if idx := strings.LastIndexByte(h, ':'); idx > 0 && !strings.HasPrefix(h, "[") {
+		h = h[:idx]
+	}
+	h = strings.Trim(h, "[]")
+	return strings.EqualFold(h, "localhost") || h == "127.0.0.1" || h == "::1"
+}
+
 func doReq(ctx context.Context, cfg Config, method, fullURL, contentType string, body []byte, auth bool) (int, http.Header, []byte, error) {
 	var reader io.Reader
 	if body != nil {
@@ -470,16 +479,45 @@ func doReq(ctx context.Context, cfg Config, method, fullURL, contentType string,
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
+	client := cfg.HTTPClient
 	if auth && strings.TrimSpace(cfg.APIKey) != "" {
+		if strings.EqualFold(req.URL.Scheme, "http") && !isLoopbackURLHost(req.URL.Host) {
+			return 0, nil, nil, fmt.Errorf("refusing to transmit API key over cleartext http:// to %q (use https://)", req.URL.Host)
+		}
 		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(cfg.APIKey))
+		origHost := req.URL.Host
+		origScheme := req.URL.Scheme
+		cp := *client
+		origRedirect := cp.CheckRedirect
+		cp.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			if !strings.EqualFold(next.URL.Host, origHost) ||
+				(strings.EqualFold(origScheme, "https") && !strings.EqualFold(next.URL.Scheme, "https")) {
+				next.Header.Del("Authorization")
+			}
+			if origRedirect != nil {
+				return origRedirect(next, via)
+			}
+			return nil
+		}
+		client = &cp
 	}
-	resp, err := cfg.HTTPClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0, nil, nil, err
 	}
 	defer resp.Body.Close()
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 20<<20))
-	return resp.StatusCode, resp.Header, respBytes, err
+	const maxRespBytes = 20 << 20
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes+1))
+	if err != nil {
+		return resp.StatusCode, resp.Header, nil, err
+	}
+	if len(respBytes) > maxRespBytes {
+		return resp.StatusCode, resp.Header, nil, fmt.Errorf("response body exceeds %d bytes", maxRespBytes)
+	}
+	return resp.StatusCode, resp.Header, respBytes, nil
 }
 
 func runPublicChecks(ctx context.Context, cfg Config, add func(CaseResult)) {

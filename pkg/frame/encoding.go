@@ -3,6 +3,7 @@ package frame
 import (
 	"bytes"
 	"fmt"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -229,12 +230,40 @@ func ScanAndRepairEncoding(raw []byte, repair bool) ([]byte, []Diagnostic, bool,
 	return out.Bytes(), nil, hadMojibake, repairs
 }
 
+func xmlDeclIsSingleByteCharset(raw []byte) bool {
+	head := raw
+	if len(head) > 256 {
+		head = head[:256]
+	}
+	s := strings.ToLower(string(head))
+	idx := strings.Index(s, "<?xml")
+	if idx < 0 {
+		return false
+	}
+	end := strings.Index(s[idx:], "?>")
+	if end < 0 {
+		return false
+	}
+	decl := s[idx : idx+end]
+	return strings.Contains(decl, "iso-8859-1") ||
+		strings.Contains(decl, "iso8859-1") ||
+		strings.Contains(decl, "iso_8859-1") ||
+		strings.Contains(decl, "latin1") ||
+		strings.Contains(decl, "latin-1") ||
+		strings.Contains(decl, "windows-1252") ||
+		strings.Contains(decl, "cp1252") ||
+		strings.Contains(decl, "x-cp1252")
+}
+
 // ScanAndRepairXMLEncoding validates UTF-8 encoding for LEDES XML payloads (valid UTF-8 >= 0x80
 // characters are spec-valid per XML 1.0 and pass untouched). Invalid non-UTF-8 Windows-1252/Latin-1
 // bytes emit ERR_NON_ASCII_ENCODING when repair is false or transcode to UTF-8 runes when repair
 // is true without injecting unescaped ASCII XML delimiters.
 func ScanAndRepairXMLEncoding(raw []byte, repair bool) ([]byte, []Diagnostic, bool, []string) {
 	if isCleanASCII(raw) || utf8.Valid(raw) {
+		return raw, nil, false, nil
+	}
+	if !repair && xmlDeclIsSingleByteCharset(raw) {
 		return raw, nil, false, nil
 	}
 	var diags []Diagnostic

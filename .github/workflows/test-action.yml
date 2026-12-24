@@ -21,7 +21,7 @@ jobs:
             conformance/testdata/valid_1998b.txt
             conformance/testdata/valid_98bi_v2_eur_vat.txt
             conformance/testdata/valid_xml21.xml
-          version: latest
+          version: source
 
       - name: Verify action outputs
         shell: bash

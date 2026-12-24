@@ -383,11 +383,12 @@ func ParsePipeDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Documen
 					continue
 				}
 				// Stop joining before swallowing a subsequent LEDES row:
-				// either acc already has enough columns and nxt starts a new row / is a complete row,
-				// or acc is a genuinely short row and nxt clearly starts a new YYYYMMDD| row.
-				if (strings.Count(curAcc, "|") >= expectedCols-1 &&
-					(looksLikeRowStart(nxtTrimmed) || (strings.HasSuffix(nxtTrimmed, "[]") && strings.Count(nxtTrimmed, "|") >= expectedCols-1))) ||
-					(!strings.HasSuffix(curAcc, "[]") && looksLikeRowStart(nxtTrimmed)) {
+				// if curAcc already ends with "[]", it is a terminated (possibly short) row — never join across [].
+				// Otherwise stop if nxt starts a new row or is itself a complete []-terminated row.
+				if strings.HasSuffix(curAcc, "[]") ||
+					(strings.Count(curAcc, "|") >= expectedCols-1 &&
+						(looksLikeRowStart(nxtTrimmed) || (strings.HasSuffix(nxtTrimmed, "[]") && strings.Count(nxtTrimmed, "|") >= expectedCols-1))) ||
+					looksLikeRowStart(nxtTrimmed) {
 					nxtCopy := nxt
 					pushback = &nxtCopy
 					break
@@ -463,13 +464,14 @@ func ParsePipeDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Documen
 				anchorsValid := (invDateAnchor == "" || isDigits8(invDateAnchor)) &&
 					(lineNumAnchor == "" || isPosInt(lineNumAnchor)) &&
 					(typeAnchor == "" || typeAnchor == "F" || typeAnchor == "E" || typeAnchor == "IF" || typeAnchor == "IE") &&
-					(lineDateAnchor == "" || isDigits8(lineDateAnchor))
+					(lineDateAnchor == "" || isDigits8(lineDateAnchor)) &&
+					rateAnchor != ""
 				if anchorsValid && lineTotalAnchor != "" {
 					if _, err := ParseDecimalScaled(lineTotalAnchor, 4); err != nil {
 						anchorsValid = false
 					}
 				}
-				if anchorsValid && rateAnchor != "" {
+				if anchorsValid {
 					if _, err := ParseScaledE4(rateAnchor); err != nil {
 						anchorsValid = false
 					}
@@ -1198,6 +1200,9 @@ func FormatPipeDocument(doc *Document, target Dialect) ([]byte, error) {
 
 	targetTaxInclusive := IsTaxInclusiveDialect(target)
 	for _, inv := range doc.Invoices {
+		if len(inv.LineItems) == 0 && len(doc.Invoices) > 1 {
+			return nil, fmt.Errorf("%w: invoice %q has 0 line items and cannot be formatted losslessly in multi-invoice pipe LEDES", ErrTruncatedRow, inv.InvoiceNumber)
+		}
 		ms := inv.MinorScale
 		if inv.Currency != "" {
 			ms = CurrencyMinorScale(inv.Currency)
@@ -1269,7 +1274,7 @@ func FormatPipeDocument(doc *Document, target Dialect) ([]byte, error) {
 			}
 			unitsStr := li.UnitsRaw
 			rateStr := li.RateRaw
-			if strings.EqualFold(li.ChargeType, "F") && li.UnitsE4 == 0 && li.RateE4 == 0 && (li.BaseAmountRaw != "" || li.BaseAmountMinor != 0) {
+			if strings.EqualFold(li.ChargeType, "F") && li.RateE4 == 0 && (li.BaseAmountRaw != "" || li.BaseAmountMinor != 0) {
 				unitsStr = "1.0000"
 				if rE4, ok := ScaleMinorToE4Checked(li.BaseAmountMinor, ms); ok {
 					rateStr = FormatScaledE4(rE4)

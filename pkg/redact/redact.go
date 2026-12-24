@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -14,7 +15,8 @@ import (
 
 // Options configures deterministic privilege-safe redaction.
 type Options struct {
-	Salt string
+	Salt  string
+	Force bool
 }
 
 // NewRandomSalt returns a 128-bit hex salt for single-run redaction when no explicit salt is provided.
@@ -27,11 +29,85 @@ func NewRandomSalt() string {
 }
 
 var (
-	subTimePrefixPattern = regexp.MustCompile(`(?i)^\(\s*(?:\d+\.\d+|\.\d+|\d+(?:\.\d+)?\s*(?:hrs?|hours?|h))\s*\)`)
-	subTimeExactPattern  = regexp.MustCompile(`(?i)^\(\s*(?:\d+\.\d+|\.\d+|\d+(?:\.\d+)?\s*(?:hrs?|hours?|h))\s*\)$`)
+	// Strict sub-time markers: realistic hour/minute durations (<= 24.0 hrs or <= 1440 mins) so
+	// dollar/settlement figures like (2500000.00) or coordinates (37.7749) are never preserved.
+	subTimePrefixPattern = regexp.MustCompile(`(?i)^[\(\[]\s*(\d+(?:\.\d{1,2})?|\.\d{1,2})\s*(hrs?|hours?|h|mins?|minutes?|m)?\s*[\)\]]`)
+	subTimeExactPattern  = regexp.MustCompile(`(?i)^[\(\[]\s*(\d+(?:\.\d{1,2})?|\.\d{1,2})\s*(hrs?|hours?|h|mins?|minutes?|m)?\s*[\)\]]$`)
+	subTimeInlinePattern = regexp.MustCompile(`(?i)^(\d+(?:\.\d{1,2})?|\.\d{1,2})\s+(hrs?|hours?|mins?|minutes?)$`)
 	actionVerbs          = []string{"Draft", "Analyze", "Prepare", "Evaluate", "Revise", "Examine", "Compile", "Assess"}
 	neutralWords         = []string{"matter", "record", "filing", "clause", "issue", "section", "document", "motion", "brief", "schedule", "notice", "memorandum", "submission", "counsel", "evidence", "protocol"}
 )
+
+func isPlausibleSubTime(numStr, unit string) bool {
+	u := strings.ToLower(strings.TrimSpace(unit))
+	if u == "" && !strings.Contains(numStr, ".") {
+		return false
+	}
+	parts := strings.SplitN(numStr, ".", 2)
+	whole := 0
+	if parts[0] != "" {
+		w, err := strconv.Atoi(parts[0])
+		if err != nil {
+			return false
+		}
+		whole = w
+	}
+	frac := 0
+	if len(parts) == 2 {
+		fStr := parts[1]
+		if len(fStr) == 1 {
+			fStr += "0"
+		}
+		if len(fStr) > 2 {
+			return false
+		}
+		f, err := strconv.Atoi(fStr)
+		if err != nil {
+			return false
+		}
+		frac = f
+	}
+	if strings.HasPrefix(u, "m") {
+		return whole < 1440 || (whole == 1440 && frac == 0)
+	}
+	return whole < 24 || (whole == 24 && frac == 0)
+}
+
+func isValidSubTimeBracket(s string, prefix bool) (int, bool) {
+	if len(s) < 3 {
+		return 0, false
+	}
+	open := s[0]
+	var closeCh byte
+	switch open {
+	case '(':
+		closeCh = ')'
+	case '[':
+		closeCh = ']'
+	default:
+		return 0, false
+	}
+	re := subTimeExactPattern
+	if prefix {
+		re = subTimePrefixPattern
+	}
+	m := re.FindStringSubmatchIndex(s)
+	if m == nil || m[0] != 0 {
+		return 0, false
+	}
+	if s[m[1]-1] != closeCh {
+		return 0, false
+	}
+	numStr := s[m[2]:m[3]]
+	unit := ""
+	if m[4] >= 0 {
+		unit = s[m[4]:m[5]]
+	}
+	if !isPlausibleSubTime(numStr, unit) {
+		return 0, false
+	}
+	return m[1], true
+}
 
 var vagueStopPhrases = map[string]bool{
 	"review file":         true,
@@ -101,9 +177,9 @@ func RedactNarrative(salt, desc string) string {
 			continue
 		}
 
-		if ch == '(' {
-			if loc := subTimePrefixPattern.FindStringIndex(desc[i:]); loc != nil && loc[0] == 0 {
-				end := i + loc[1]
+		if ch == '(' || ch == '[' {
+			if span, ok := isValidSubTimeBracket(desc[i:], true); ok {
+				end := i + span
 				if end == len(desc) || desc[end] == ' ' || desc[end] == '\t' || desc[end] == '\n' || desc[end] == '\r' || desc[end] == ';' || desc[end] == '.' || desc[end] == ',' {
 					out.WriteString(desc[i:end])
 					i = end
@@ -141,14 +217,32 @@ func RedactNarrative(salt, desc string) string {
 			continue
 		}
 
-		// Preserve (0.x) sub-time markers verbatim
-		if subTimeExactPattern.MatchString(core) {
+		// Preserve (0.x) / [1.5 hrs] / (30 mins) sub-time markers verbatim
+		if _, ok := isValidSubTimeBracket(core, false); ok {
 			out.WriteString(core)
 			out.WriteString(trail)
 			if strings.ContainsAny(trail, ";.") {
 				clauseStart = true
 			}
 			continue
+		}
+		// Preserve inline "1.5 hrs" / "30 mins" sub-time markers when followed by space+unit
+		if trail == "" && i < len(desc) && desc[i] == ' ' {
+			uStart := i + 1
+			uEnd := uStart
+			for uEnd < len(desc) && desc[uEnd] != ' ' && desc[uEnd] != '\t' && desc[uEnd] != '\n' && desc[uEnd] != '\r' && desc[uEnd] != ';' && desc[uEnd] != ',' && desc[uEnd] != '.' {
+				uEnd++
+			}
+			if uEnd > uStart {
+				unitTok := desc[uStart:uEnd]
+				if m := subTimeInlinePattern.FindStringSubmatch(core + " " + unitTok); m != nil && isPlausibleSubTime(m[1], m[2]) {
+					out.WriteString(core)
+					out.WriteByte(' ')
+					out.WriteString(unitTok)
+					i = uEnd
+					continue
+				}
+			}
 		}
 
 		// Preserve pure short function words/prepositions that carry no privilege PII
@@ -221,9 +315,16 @@ func RedactDocument(doc *frame.Document, opts Options) *frame.Document {
 		opts.Salt = NewRandomSalt()
 	}
 	cp := *doc
+	cp.Diagnostics = nil
 	cp.Invoices = make([]frame.Invoice, len(doc.Invoices))
 	for i, inv := range doc.Invoices {
 		rInv := inv
+		if rInv.AccountType != "" {
+			upAcct := strings.ToUpper(strings.TrimSpace(rInv.AccountType))
+			if upAcct != "O" && upAcct != "T" {
+				rInv.AccountType = maskID(opts.Salt, "account_type", "ACCT", rInv.AccountType)
+			}
+		}
 		rInv.InvoiceNumber = maskID(opts.Salt, "invoice_number", "INV", inv.InvoiceNumber)
 		rInv.ClientID = maskID(opts.Salt, "client_id", "CL", inv.ClientID)
 		rInv.ClientName = maskText(opts.Salt, "client_name", "Client Entity", inv.ClientName)
@@ -261,6 +362,12 @@ func RedactDocument(doc *frame.Document, opts Options) *frame.Document {
 		rInv.MatterTaxID = maskID(opts.Salt, "matter_tax", "MTAX", inv.MatterTaxID)
 		rInv.PONumber = maskID(opts.Salt, "po_number", "PO", inv.PONumber)
 		rInv.Description = RedactNarrative(opts.Salt, inv.Description)
+		if opts.Force {
+			rInv.ReportedTotalRaw = ""
+			rInv.ReportedNetTotalRaw = ""
+			rInv.ReportedTaxTotalRaw = ""
+			rInv.ReportedHeaderTaxRaw = ""
+		}
 		if len(inv.RegulatoryStatements) > 0 {
 			rInv.RegulatoryStatements = make([]string, len(inv.RegulatoryStatements))
 			for idx, rs := range inv.RegulatoryStatements {
@@ -273,6 +380,7 @@ func RedactDocument(doc *frame.Document, opts Options) *frame.Document {
 				rEh := eh
 				rEh.Vendor = maskID(opts.Salt, "ext_vendor", "VND", eh.Vendor)
 				rEh.App = maskID(opts.Salt, "ext_app", "APP", eh.App)
+				rEh.Sequence = maskID(opts.Salt, "ext_seq", "SEQ", eh.Sequence)
 				rEh.Name = maskID(opts.Salt, "ext_name", "KEY", eh.Name)
 				rEh.Value = maskID(opts.Salt, "ext_val", "VAL", eh.Value)
 				rInv.ExtendHeaders[idx] = rEh
@@ -296,6 +404,16 @@ func RedactDocument(doc *frame.Document, opts Options) *frame.Document {
 				rLi.TimekeeperLast = strings.ToUpper(hex.EncodeToString(sum[:2]))
 			}
 			rLi.Description = RedactNarrative(opts.Salt, li.Description)
+			if opts.Force {
+				rLi.LineNumberRaw = ""
+				rLi.UnitsRaw = ""
+				rLi.RateRaw = ""
+				rLi.AdjustmentRaw = ""
+				rLi.BaseAmountRaw = ""
+				rLi.TotalRaw = ""
+				rLi.TaxRateRaw = ""
+				rLi.TaxTotalRaw = ""
+			}
 			rInv.LineItems[j] = rLi
 		}
 		cp.Invoices[i] = rInv

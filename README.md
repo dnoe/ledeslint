@@ -104,7 +104,7 @@ ledesconform --base-url https://api.ledeshook.dev --profile all --require-auth
   - Offline CI/CD via `dnoe/ledeslint@v0`, local `ledeslint mcp` stdio JSON-RPC 2.0 server, and `ledesconform --offline` golden fixture suite.
 - **Hosted SaaS API ([`ledeshook.dev`](https://ledeshook.dev), `--api` commands):**
   - Portal-specific Outside Counsel Guidelines (OCG) enforcement profiles (`legaltracker`, `counsellink`, `tymetrix360`, `brightflag`), managed API keys, spend-cap enforcement (`X-Spend-Cap-USD`), `@in.ledeshook.dev` zero-disk SMTP-to-webhook intake, and hosted `/v1/parse`, `/v1/generate`, `/v1/convert` endpoints.
-  - **Pricing:** `$0/mo` Sandbox (50 units/mo); `$49/mo` or `$490/yr` Metered Pro (500 units/mo incl. + `$0.04 -> $0.02 -> $0.01`); `$249/mo` or `$2,490/yr` Platform/OEM (10,000 units/mo incl.) — all paid plans include unrestricted multi-tenant SaaS & OEM embedding (`$0/yr` royalties).
+  - **Pricing:** `$0/mo` Sandbox (50 units/mo); `$49/mo` or `$490/yr` Metered Pro (500 units/mo incl. + `$0.04 -> $0.02 -> $0.01`, single-organization commercial use); `$249/mo` or `$2,490/yr` Platform/OEM (10,000 units/mo incl. + multi-tenant SaaS & OEM white-label embedding, `$0/yr` royalties). See [ledeshook.dev/terms](https://ledeshook.dev/terms) for full licensing terms.
 
 ## LEDES & Portal Reference Guides (`ledeshook.dev/docs`)
 

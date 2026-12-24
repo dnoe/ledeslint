@@ -7,19 +7,19 @@
     <city>Boston</city>
     <client>
       <cl_id>CL-A</cl_id>
-      <matter>
-        <lf_matter_id>M-A</lf_matter_id>
-        <invoice>
-          <invoice_info>
-            <inv_id>INV-A</inv_id>
-            <inv_date>2026-11-30</inv_date>
-            <inv_start_date>2026-11-01</inv_start_date>
-            <inv_end_date>2026-11-30</inv_end_date>
-            <inv_currency>USD</inv_currency>
-            <inv_net_total>500.00</inv_net_total>
-            <inv_tax_total>0.00</inv_tax_total>
-            <inv_total_net_due>500.00</inv_total_net_due>
-          </invoice_info>
+      <invoice>
+        <invoice_info>
+          <inv_id>INV-A</inv_id>
+          <inv_date>2026-11-30</inv_date>
+          <inv_start_date>2026-11-01</inv_start_date>
+          <inv_end_date>2026-11-30</inv_end_date>
+          <inv_currency>USD</inv_currency>
+          <inv_net_total>500.00</inv_net_total>
+          <inv_tax_total>0.00</inv_tax_total>
+          <inv_total_net_due>500.00</inv_total_net_due>
+        </invoice_info>
+        <matter>
+          <lf_matter_id>M-A</lf_matter_id>
           <fee type="F">
             <line_item_number>1</line_item_number>
             <charge_date>2026-11-10</charge_date>
@@ -32,8 +32,8 @@
             <rate>500.0000</rate>
             <total_amount>500.00</total_amount>
           </fee>
-        </invoice>
-      </matter>
+        </matter>
+      </invoice>
     </client>
   </firm>
   <firm>
@@ -41,19 +41,19 @@
     <lf_name>Beta LLP</lf_name>
     <client>
       <cl_id>CL-B</cl_id>
-      <matter>
-        <lf_matter_id>M-B</lf_matter_id>
-        <invoice>
-          <invoice_info>
-            <inv_id>INV-B</inv_id>
-            <inv_date>2026-11-30</inv_date>
-            <inv_start_date>2026-11-01</inv_start_date>
-            <inv_end_date>2026-11-30</inv_end_date>
-            <inv_currency>USD</inv_currency>
-            <inv_net_total>400.00</inv_net_total>
-            <inv_tax_total>0.00</inv_tax_total>
-            <inv_total_net_due>400.00</inv_total_net_due>
-          </invoice_info>
+      <invoice>
+        <invoice_info>
+          <inv_id>INV-B</inv_id>
+          <inv_date>2026-11-30</inv_date>
+          <inv_start_date>2026-11-01</inv_start_date>
+          <inv_end_date>2026-11-30</inv_end_date>
+          <inv_currency>USD</inv_currency>
+          <inv_net_total>400.00</inv_net_total>
+          <inv_tax_total>0.00</inv_tax_total>
+          <inv_total_net_due>400.00</inv_total_net_due>
+        </invoice_info>
+        <matter>
+          <lf_matter_id>M-B</lf_matter_id>
           <fee type="F">
             <line_item_number>1</line_item_number>
             <charge_date>2026-11-12</charge_date>
@@ -66,8 +66,8 @@
             <rate>400.0000</rate>
             <total_amount>400.00</total_amount>
           </fee>
-        </invoice>
-      </matter>
+        </matter>
+      </invoice>
     </client>
   </firm>
 </ledesxmlebilling2.1>

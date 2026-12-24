@@ -9,14 +9,16 @@ import (
 	"strings"
 )
 
-// CurrencyMinorScale returns the ISO 4217 minor-unit exponent (0, 2, or 3).
+// CurrencyMinorScale returns the ISO 4217 minor-unit exponent (0, 2, 3, or 4).
 func CurrencyMinorScale(code string) int {
 	switch strings.ToUpper(strings.TrimSpace(code)) {
 	case "BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW",
-		"PYG", "RWF", "UGX", "VND", "VUV", "XAF", "XOF", "XPF":
+		"PYG", "RWF", "UGX", "UYI", "VND", "VUV", "XAF", "XOF", "XPF":
 		return 0
 	case "BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND":
 		return 3
+	case "CLF", "UYW":
+		return 4
 	default:
 		return 2
 	}

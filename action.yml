@@ -62,8 +62,9 @@ runs:
           (cd "${ACTION_PATH}" && go build -o "${BIN_PATH}" ./cmd/ledeslint)
         else
           case "${RUNNER_OS_NAME}" in
-            Linux) OS="linux" ;;
-            macOS) OS="darwin" ;;
+            Linux) OS="linux"; EXT="tar.gz"; BIN_NAME="ledeslint" ;;
+            macOS) OS="darwin"; EXT="tar.gz"; BIN_NAME="ledeslint" ;;
+            Windows) OS="windows"; EXT="zip"; BIN_NAME="ledeslint.exe" ;;
             *)
               echo "::error::Unsupported runner OS: ${RUNNER_OS_NAME}"
               exit 1
@@ -94,7 +95,7 @@ runs:
           fi
 
           VER="${TAG#v}"
-          ARCHIVE="ledeslint_${VER}_${OS}_${ARCH}.tar.gz"
+          ARCHIVE="ledeslint_${VER}_${OS}_${ARCH}.${EXT}"
           BASE_URL="https://github.com/dnoe/ledeslint/releases/download/${TAG}"
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "${TMP_DIR}"' EXIT
@@ -124,12 +125,17 @@ runs:
             exit 1
           fi
 
-          tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
-          FOUND_BIN="$(find "${TMP_DIR}" -maxdepth 2 -type f -name ledeslint | head -n 1)"
+          if [ "${EXT}" = "zip" ]; then
+            unzip -q "${TMP_DIR}/${ARCHIVE}" -d "${TMP_DIR}"
+          else
+            tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
+          fi
+          FOUND_BIN="$(find "${TMP_DIR}" -maxdepth 2 -type f -name "${BIN_NAME}" | head -n 1)"
           if [ -z "${FOUND_BIN}" ]; then
-            echo "::error::ledeslint binary not found inside ${ARCHIVE}"
+            echo "::error::${BIN_NAME} binary not found inside ${ARCHIVE}"
             exit 1
           fi
+          BIN_PATH="${BIN_DIR}/${BIN_NAME}"
           mv "${FOUND_BIN}" "${BIN_PATH}"
           chmod +x "${BIN_PATH}"
         fi
@@ -185,8 +191,18 @@ runs:
             matched = []
             seen = set()
 
+            workspace_real = os.path.realpath(os.environ.get("GITHUB_WORKSPACE", os.getcwd()))
+
             def add_file(p: str):
                 norm = os.path.normpath(p)
+                real = os.path.realpath(norm)
+                try:
+                    common = os.path.commonpath([workspace_real, real])
+                except ValueError:
+                    common = ""
+                if common != workspace_real:
+                    print(f"::warning::Skipping path outside workspace: {norm}")
+                    return
                 if norm not in seen:
                     seen.add(norm)
                     matched.append(norm)
@@ -233,7 +249,7 @@ runs:
 
         for path in files:
             checked += 1
-            proc = subprocess.run(base_cmd + [path], capture_output=True, text=True)
+            proc = subprocess.run(base_cmd + ["--", path], capture_output=True, text=True)
             data = None
             if proc.stdout.strip():
                 try:

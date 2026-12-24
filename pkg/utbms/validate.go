@@ -30,13 +30,13 @@ func IsTaskCode(code string) bool {
 	return ok && e.Category == CategoryTask
 }
 
-// IsActivityCode returns true if code is a known UTBMS activity code (A101-A111).
+// IsActivityCode returns true if code is a known UTBMS activity code (A101-A114).
 func IsActivityCode(code string) bool {
 	e, ok := Lookup(code)
 	return ok && e.Category == CategoryActivity
 }
 
-// IsExpenseCode returns true if code is a known UTBMS expense code (E101-E124).
+// IsExpenseCode returns true if code is a known UTBMS expense code (E101-E131).
 func IsExpenseCode(code string) bool {
 	e, ok := Lookup(code)
 	return ok && e.Category == CategoryExpense
@@ -71,7 +71,7 @@ func ValidateLineCodesWithTimekeeper(adjType, taskCode, activityCode, expenseCod
 				Severity: "error",
 				Code:     "ERR_UTBMS_TYPE_MISMATCH",
 				Field:    "LINE_ITEM_EXPENSE_CODE",
-				Message:  fmt.Sprintf("fee line ('F') must not carry expense code %.24q", truncVal(exp)),
+				Message:  fmt.Sprintf("fee line ('F') must not carry expense code %q", truncVal(exp)),
 			})
 		}
 		if task != "" && strings.HasPrefix(task, "E") {
@@ -79,7 +79,7 @@ func ValidateLineCodesWithTimekeeper(adjType, taskCode, activityCode, expenseCod
 				Severity: "error",
 				Code:     "ERR_UTBMS_TYPE_MISMATCH",
 				Field:    "LINE_ITEM_TASK_CODE",
-				Message:  fmt.Sprintf("fee line ('F') has expense code %.24q in LINE_ITEM_TASK_CODE", truncVal(task)),
+				Message:  fmt.Sprintf("fee line ('F') has expense code %q in LINE_ITEM_TASK_CODE", truncVal(task)),
 			})
 		}
 		if requireTaskActivity {
@@ -95,7 +95,7 @@ func ValidateLineCodesWithTimekeeper(adjType, taskCode, activityCode, expenseCod
 					Severity: "error",
 					Code:     "ERR_UTBMS_TYPE_MISMATCH",
 					Field:    "LINE_ITEM_TASK_CODE",
-					Message:  fmt.Sprintf("unknown UTBMS task code %.24q on fee line", truncVal(task)),
+					Message:  fmt.Sprintf("unknown UTBMS task code %q on fee line", truncVal(task)),
 				})
 			}
 			if act == "" {
@@ -110,7 +110,7 @@ func ValidateLineCodesWithTimekeeper(adjType, taskCode, activityCode, expenseCod
 					Severity: "error",
 					Code:     "ERR_UTBMS_TYPE_MISMATCH",
 					Field:    "LINE_ITEM_ACTIVITY_CODE",
-					Message:  fmt.Sprintf("unknown UTBMS activity code %.24q on fee line", truncVal(act)),
+					Message:  fmt.Sprintf("unknown UTBMS activity code %q on fee line", truncVal(act)),
 				})
 			}
 		} else {
@@ -119,7 +119,7 @@ func ValidateLineCodesWithTimekeeper(adjType, taskCode, activityCode, expenseCod
 					Severity: "error",
 					Code:     "ERR_UTBMS_TYPE_MISMATCH",
 					Field:    "LINE_ITEM_TASK_CODE",
-					Message:  fmt.Sprintf("invalid UTBMS task code %.24q on fee line", truncVal(task)),
+					Message:  fmt.Sprintf("invalid UTBMS task code %q on fee line", truncVal(task)),
 				})
 			}
 			if act != "" && !IsActivityCode(act) {
@@ -127,7 +127,7 @@ func ValidateLineCodesWithTimekeeper(adjType, taskCode, activityCode, expenseCod
 					Severity: "error",
 					Code:     "ERR_UTBMS_TYPE_MISMATCH",
 					Field:    "LINE_ITEM_ACTIVITY_CODE",
-					Message:  fmt.Sprintf("invalid UTBMS activity code %.24q on fee line", truncVal(act)),
+					Message:  fmt.Sprintf("invalid UTBMS activity code %q on fee line", truncVal(act)),
 				})
 			}
 		}
@@ -136,7 +136,7 @@ func ValidateLineCodesWithTimekeeper(adjType, taskCode, activityCode, expenseCod
 				Severity: "error",
 				Code:     "ERR_UTBMS_TYPE_MISMATCH",
 				Field:    "TIMEKEEPER_CLASSIFICATION",
-				Message:  fmt.Sprintf("invalid TIMEKEEPER_CLASSIFICATION %.24q", truncVal(tk)),
+				Message:  fmt.Sprintf("invalid TIMEKEEPER_CLASSIFICATION %q", truncVal(tk)),
 			})
 		}
 
@@ -146,7 +146,7 @@ func ValidateLineCodesWithTimekeeper(adjType, taskCode, activityCode, expenseCod
 				Severity: "error",
 				Code:     "ERR_UTBMS_TYPE_MISMATCH",
 				Field:    "LINE_ITEM_TASK_CODE",
-				Message:  fmt.Sprintf("expense line ('E') must not carry task code %.24q", truncVal(task)),
+				Message:  fmt.Sprintf("expense line ('E') must not carry task code %q", truncVal(task)),
 			})
 		}
 		if act != "" {
@@ -154,7 +154,7 @@ func ValidateLineCodesWithTimekeeper(adjType, taskCode, activityCode, expenseCod
 				Severity: "error",
 				Code:     "ERR_UTBMS_TYPE_MISMATCH",
 				Field:    "LINE_ITEM_ACTIVITY_CODE",
-				Message:  fmt.Sprintf("expense line ('E') must not carry activity code %.24q", truncVal(act)),
+				Message:  fmt.Sprintf("expense line ('E') must not carry activity code %q", truncVal(act)),
 			})
 		}
 		if exp == "" {
@@ -171,7 +171,7 @@ func ValidateLineCodesWithTimekeeper(adjType, taskCode, activityCode, expenseCod
 				Severity: "error",
 				Code:     "ERR_UTBMS_TYPE_MISMATCH",
 				Field:    "LINE_ITEM_EXPENSE_CODE",
-				Message:  fmt.Sprintf("unknown UTBMS expense code %.24q on expense line", truncVal(exp)),
+				Message:  fmt.Sprintf("unknown UTBMS expense code %q on expense line", truncVal(exp)),
 			})
 		}
 		if trimmedTKID != "" {
@@ -199,7 +199,7 @@ func ValidateLineCodesWithTimekeeper(adjType, taskCode, activityCode, expenseCod
 					Severity: "error",
 					Code:     "ERR_UTBMS_TYPE_MISMATCH",
 					Field:    "LINE_ITEM_EXPENSE_CODE",
-					Message:  fmt.Sprintf("invoice fee adjustment ('IF') must not carry expense code %.24q", truncVal(exp)),
+					Message:  fmt.Sprintf("invoice fee adjustment ('IF') must not carry expense code %q", truncVal(exp)),
 				})
 			}
 			if task != "" && !IsTaskCode(task) {
@@ -207,7 +207,7 @@ func ValidateLineCodesWithTimekeeper(adjType, taskCode, activityCode, expenseCod
 					Severity: "error",
 					Code:     "ERR_UTBMS_TYPE_MISMATCH",
 					Field:    "LINE_ITEM_TASK_CODE",
-					Message:  fmt.Sprintf("invalid UTBMS task code %.24q on invoice fee adjustment ('IF')", truncVal(task)),
+					Message:  fmt.Sprintf("invalid UTBMS task code %q on invoice fee adjustment ('IF')", truncVal(task)),
 				})
 			}
 			if act != "" && !IsActivityCode(act) {
@@ -215,7 +215,7 @@ func ValidateLineCodesWithTimekeeper(adjType, taskCode, activityCode, expenseCod
 					Severity: "error",
 					Code:     "ERR_UTBMS_TYPE_MISMATCH",
 					Field:    "LINE_ITEM_ACTIVITY_CODE",
-					Message:  fmt.Sprintf("invalid UTBMS activity code %.24q on invoice fee adjustment ('IF')", truncVal(act)),
+					Message:  fmt.Sprintf("invalid UTBMS activity code %q on invoice fee adjustment ('IF')", truncVal(act)),
 				})
 			}
 		}
@@ -225,7 +225,7 @@ func ValidateLineCodesWithTimekeeper(adjType, taskCode, activityCode, expenseCod
 					Severity: "error",
 					Code:     "ERR_UTBMS_TYPE_MISMATCH",
 					Field:    "LINE_ITEM_TASK_CODE",
-					Message:  fmt.Sprintf("invoice expense adjustment ('IE') must not carry task code %.24q", truncVal(task)),
+					Message:  fmt.Sprintf("invoice expense adjustment ('IE') must not carry task code %q", truncVal(task)),
 				})
 			}
 			if act != "" {
@@ -233,7 +233,7 @@ func ValidateLineCodesWithTimekeeper(adjType, taskCode, activityCode, expenseCod
 					Severity: "error",
 					Code:     "ERR_UTBMS_TYPE_MISMATCH",
 					Field:    "LINE_ITEM_ACTIVITY_CODE",
-					Message:  fmt.Sprintf("invoice expense adjustment ('IE') must not carry activity code %.24q", truncVal(act)),
+					Message:  fmt.Sprintf("invoice expense adjustment ('IE') must not carry activity code %q", truncVal(act)),
 				})
 			}
 			if exp != "" && !IsExpenseCode(exp) {
@@ -241,7 +241,7 @@ func ValidateLineCodesWithTimekeeper(adjType, taskCode, activityCode, expenseCod
 					Severity: "error",
 					Code:     "ERR_UTBMS_TYPE_MISMATCH",
 					Field:    "LINE_ITEM_EXPENSE_CODE",
-					Message:  fmt.Sprintf("invalid UTBMS expense code %.24q on invoice expense adjustment ('IE')", truncVal(exp)),
+					Message:  fmt.Sprintf("invalid UTBMS expense code %q on invoice expense adjustment ('IE')", truncVal(exp)),
 				})
 			}
 		}
@@ -251,7 +251,7 @@ func ValidateLineCodesWithTimekeeper(adjType, taskCode, activityCode, expenseCod
 			Severity: "error",
 			Code:     "ERR_UTBMS_TYPE_MISMATCH",
 			Field:    "EXP/FEE/INV_ADJ_TYPE",
-			Message:  fmt.Sprintf("invalid EXP/FEE/INV_ADJ_TYPE %.24q (expected F, E, IF, or IE)", truncVal(adj)),
+			Message:  fmt.Sprintf("invalid EXP/FEE/INV_ADJ_TYPE %q (expected F, E, IF, or IE)", truncVal(adj)),
 		})
 	}
 

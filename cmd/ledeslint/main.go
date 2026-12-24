@@ -21,7 +21,7 @@ import (
 )
 
 var (
-	version = "0.1.6"
+	version = "0.1.8"
 	commit  = "dev"
 )
 
@@ -656,7 +656,7 @@ func cmdRedact(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		return 1
 	}
-	redactedDoc := redact.RedactDocument(doc, redact.Options{Salt: *salt})
+	redactedDoc := redact.RedactDocument(doc, redact.Options{Salt: *salt, Force: *force})
 	redacted, err := frame.Format(redactedDoc, doc.Dialect)
 	if err != nil {
 		fmt.Fprintf(stderr, "redact error: %v\n", err)
@@ -834,11 +834,46 @@ func cmdConvert(args []string, stdin io.Reader, stdout, stderr io.Writer, httpCl
 	return code
 }
 
+func isLoopbackHost(host string) bool {
+	h := strings.TrimSpace(host)
+	if idx := strings.LastIndexByte(h, ':'); idx > 0 && !strings.HasPrefix(h, "[") {
+		h = h[:idx]
+	}
+	h = strings.Trim(h, "[]")
+	if strings.EqualFold(h, "localhost") || h == "127.0.0.1" || h == "::1" {
+		return true
+	}
+	return false
+}
+
+func validateEndpointTLS(rawURL string) (*url.URL, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid endpoint URL: %w", err)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return u, nil
+	case "http":
+		if isLoopbackHost(u.Host) {
+			return u, nil
+		}
+		return nil, fmt.Errorf("refusing to send LEDESHOOK_API_KEY over cleartext http:// to non-loopback host %q (use https://)", u.Host)
+	default:
+		return nil, fmt.Errorf("unsupported endpoint scheme %q (expected https://)", u.Scheme)
+	}
+}
+
 func callHostedAPI(reqURL, contentType string, body []byte, spendCap string, stdout, stderr io.Writer, httpClient *http.Client) int {
 	apiKey := strings.TrimSpace(os.Getenv("LEDESHOOK_API_KEY"))
 	if apiKey == "" {
 		fmt.Fprintln(stderr, "LEDESHOOK_API_KEY is not set (get a free 50-unit/mo sandbox key at https://ledeshook.dev)")
 		return 3
+	}
+	parsedURL, err := validateEndpointTLS(reqURL)
+	if err != nil {
+		fmt.Fprintf(stderr, "endpoint error: %v\n", err)
+		return 2
 	}
 	req, err := http.NewRequest(http.MethodPost, reqURL, bytes.NewReader(body))
 	if err != nil {
@@ -850,13 +885,37 @@ func callHostedAPI(reqURL, contentType string, body []byte, spendCap string, std
 	if strings.TrimSpace(spendCap) != "" {
 		req.Header.Set("X-Spend-Cap-USD", strings.TrimSpace(spendCap))
 	}
-	resp, err := httpClient.Do(req)
+	client := *httpClient
+	origCheckRedirect := client.CheckRedirect
+	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		if !strings.EqualFold(next.URL.Host, parsedURL.Host) ||
+			(strings.EqualFold(parsedURL.Scheme, "https") && !strings.EqualFold(next.URL.Scheme, "https")) {
+			next.Header.Del("Authorization")
+		}
+		if origCheckRedirect != nil {
+			return origCheckRedirect(next, via)
+		}
+		return nil
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		fmt.Fprintf(stderr, "http error: %v\n", err)
 		return 2
 	}
 	defer resp.Body.Close()
-	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 20<<20))
+	const maxRespBytes = 20 << 20
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes+1))
+	if err != nil {
+		fmt.Fprintf(stderr, "read error: %v\n", err)
+		return 2
+	}
+	if len(respBytes) > maxRespBytes {
+		fmt.Fprintf(stderr, "response error: body exceeds %d bytes\n", maxRespBytes)
+		return 2
+	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusTooManyRequests {
 		if len(respBytes) > 0 {
 			_, _ = stderr.Write(respBytes)

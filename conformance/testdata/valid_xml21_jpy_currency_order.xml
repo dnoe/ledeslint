@@ -6,19 +6,19 @@
     <client>
       <cl_id>ACME-JP</cl_id>
       <cl_name>Acme Japan KK</cl_name>
-      <matter>
-        <lf_matter_id>M-JP-01</lf_matter_id>
-        <invoice>
-          <invoice_info>
-            <inv_id>INV-JP-1</inv_id>
-            <inv_date>2026-11-30</inv_date>
-            <inv_start_date>2026-11-01</inv_start_date>
-            <inv_end_date>2026-11-30</inv_end_date>
-            <inv_net_total>2500</inv_net_total>
-            <inv_tax_total>250</inv_tax_total>
-            <inv_total_net_due>2750</inv_total_net_due>
-            <inv_currency>JPY</inv_currency>
-          </invoice_info>
+      <invoice>
+        <invoice_info>
+          <inv_id>INV-JP-1</inv_id>
+          <inv_date>2026-11-30</inv_date>
+          <inv_start_date>2026-11-01</inv_start_date>
+          <inv_end_date>2026-11-30</inv_end_date>
+          <inv_currency>JPY</inv_currency>
+          <inv_net_total>2500</inv_net_total>
+          <inv_tax_total>250</inv_tax_total>
+          <inv_total_net_due>2750</inv_total_net_due>
+        </invoice_info>
+        <matter>
+          <lf_matter_id>M-JP-01</lf_matter_id>
           <fee type="F">
             <line_item_number>1</line_item_number>
             <charge_date>2026-11-15</charge_date>
@@ -37,8 +37,8 @@
               <tx_type>JCT</tx_type>
             </tax>
           </fee>
-        </invoice>
-      </matter>
+        </matter>
+      </invoice>
     </client>
   </firm>
 </ledesxmlebilling2.1>

@@ -47,6 +47,8 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           provenance: false
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
           tags: |
             ghcr.io/dnoe/ledeslint:${{ steps.meta.outputs.version }}
             ghcr.io/dnoe/ledeslint:latest
@@ -66,10 +68,20 @@ jobs:
             exit 1
           fi
 
-      - name: Install mcp-publisher
+      - name: Install mcp-publisher (pinned version + SHA-256 verification)
+        env:
+          MCP_PUBLISHER_VERSION: v1.3.1
+          MCP_PUBLISHER_SHA256: "REPLACE_WITH_VERIFIED_SHA256_ON_NEXT_TAG"
         run: |
           set -euo pipefail
-          curl -fsSL -o mcp-publisher.tar.gz "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz"
+          URL="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz"
+          curl -fsSL -o mcp-publisher.tar.gz "${URL}"
+          if [ "${MCP_PUBLISHER_SHA256}" != "REPLACE_WITH_VERIFIED_SHA256_ON_NEXT_TAG" ]; then
+            echo "${MCP_PUBLISHER_SHA256}  mcp-publisher.tar.gz" | sha256sum -c -
+          else
+            echo "::error::MCP_PUBLISHER_SHA256 must be pinned before publishing to MCP Registry"
+            exit 1
+          fi
           tar -xzf mcp-publisher.tar.gz mcp-publisher
           chmod +x mcp-publisher
 
