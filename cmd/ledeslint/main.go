@@ -21,7 +21,7 @@ import (
 )
 
 var (
-	version = "0.1.8"
+	version = "0.1.9"
 	commit  = "dev"
 )
 
@@ -61,7 +61,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, httpClient *h
 	case "convert":
 		return cmdConvert(args[1:], stdin, stdout, stderr, httpClient)
 	case "mcp":
-		return cmdMCP(stdin, stdout, stderr, httpClient)
+		return cmdMCP(args[1:], stdin, stdout, stderr, httpClient)
 	default:
 		fmt.Fprintf(stderr, "ledeslint: unknown command %q\n", args[0])
 		printUsage(stderr)
@@ -171,15 +171,30 @@ func parseRepairFlags(raw string) (mojibake, pipes bool, err error) {
 	return mojibake, pipes, nil
 }
 
+func parseSubcommandFlags(fs *flag.FlagSet, args []string, stdout, stderr io.Writer) (done bool, code int) {
+	var buf bytes.Buffer
+	fs.SetOutput(&buf)
+	if err := fs.Parse(permuteFlags(fs, args)); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			_, _ = stdout.Write(buf.Bytes())
+			return true, 0
+		}
+		_, _ = stderr.Write(buf.Bytes())
+		return true, 2
+	}
+	fs.SetOutput(stderr)
+	return false, 0
+}
+
 func parseTargetDialect(raw string) (frame.Dialect, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "":
+	case "", "none":
 		return "", nil
 	case "1998b", "ledes1998b", "ledes_1998b":
 		return frame.Dialect1998B, nil
 	case "98bi", "ledes98bi", "ledes_98bi":
 		return frame.Dialect98BI, nil
-	case "98bi_v2", "98biv2", "ledes98bi_v2", "ledes_98bi_v2":
+	case "98bi_v2", "98bi-v2", "98biv2", "ledes98bi_v2", "ledes-98bi-v2", "ledes_98bi_v2":
 		return frame.Dialect98BIV2, nil
 	case "xml20", "xml2.0", "ledes_xml_20":
 		return frame.DialectXML20, nil
@@ -446,8 +461,8 @@ func cmdCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	roundingFlag := fs.String("rounding", "half_up", "rounding mode (half_up, half_even)")
 	repair := fs.String("repair", "none", "comma-separated repairs: mojibake,pipes,all,none")
 	strictUTBMS := fs.Bool("strict-utbms", false, "require UTBMS task/activity/expense codes on all F/E lines")
-	if err := fs.Parse(permuteFlags(fs, args)); err != nil {
-		return 2
+	if done, code := parseSubcommandFlags(fs, args, stdout, stderr); done {
+		return code
 	}
 	prof, pErr := resolveCheckProfile(*profileFlag)
 	if pErr != nil {
@@ -544,8 +559,8 @@ func cmdFmt(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	repair := fs.String("repair", "none", "comma-separated repairs: mojibake,pipes,all,none")
 	force := fs.Bool("force", false, "format even if parse diagnostics contain errors")
 	outPath := fs.String("o", "", "output file path")
-	if err := fs.Parse(permuteFlags(fs, args)); err != nil {
-		return 2
+	if done, code := parseSubcommandFlags(fs, args, stdout, stderr); done {
+		return code
 	}
 	if fs.NArg() > 1 {
 		fmt.Fprintf(stderr, "usage: ledeslint fmt [--target DIALECT] [--repair LIST] [--force] [-o out] [file] (unexpected extra argument %q)\n", fs.Arg(1))
@@ -595,8 +610,8 @@ func cmdExplain(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("explain", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	jsonOut := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(permuteFlags(fs, args)); err != nil {
-		return 2
+	if done, code := parseSubcommandFlags(fs, args, stdout, stderr); done {
+		return code
 	}
 	if fs.NArg() == 0 {
 		fmt.Fprintln(stderr, "usage: ledeslint explain [--json] <query>")
@@ -631,8 +646,8 @@ func cmdRedact(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	salt := fs.String("salt", "", "deterministic salt for masking tokens (random per-run salt generated if omitted)")
 	force := fs.Bool("force", false, "redact even if parse diagnostics contain errors")
 	outPath := fs.String("o", "", "output file path")
-	if err := fs.Parse(permuteFlags(fs, args)); err != nil {
-		return 2
+	if done, code := parseSubcommandFlags(fs, args, stdout, stderr); done {
+		return code
 	}
 	if fs.NArg() > 1 {
 		fmt.Fprintf(stderr, "usage: ledeslint redact [--salt STR] [--force] [-o out] [file] (unexpected extra argument %q)\n", fs.Arg(1))
@@ -687,8 +702,8 @@ func cmdParse(args []string, stdin io.Reader, stdout, stderr io.Writer, httpClie
 	repair := fs.String("repair", "none", "repair flags (none, mojibake, pipes, all)")
 	endpoint := fs.String("endpoint", "", "API base URL")
 	spendCap := fs.String("spend-cap", "", "optional X-Spend-Cap-USD header")
-	if err := fs.Parse(permuteFlags(fs, args)); err != nil {
-		return 2
+	if done, code := parseSubcommandFlags(fs, args, stdout, stderr); done {
+		return code
 	}
 	if !*useAPI {
 		fmt.Fprintln(stderr, "ledeslint parse requires --api (or use 'ledeslint check' for offline diagnostics)")
@@ -721,8 +736,8 @@ func cmdGenerate(args []string, stdin io.Reader, stdout, stderr io.Writer, httpC
 	profile := fs.String("profile", "legaltracker", "portal profile")
 	endpoint := fs.String("endpoint", "", "API base URL")
 	spendCap := fs.String("spend-cap", "", "optional X-Spend-Cap-USD header")
-	if err := fs.Parse(permuteFlags(fs, args)); err != nil {
-		return 2
+	if done, code := parseSubcommandFlags(fs, args, stdout, stderr); done {
+		return code
 	}
 	if !*useAPI {
 		fmt.Fprintln(stderr, "ledeslint generate requires --api")
@@ -756,8 +771,8 @@ func cmdConvert(args []string, stdin io.Reader, stdout, stderr io.Writer, httpCl
 	endpoint := fs.String("endpoint", "", "API base URL")
 	spendCap := fs.String("spend-cap", "", "optional X-Spend-Cap-USD header")
 	outPath := fs.String("o", "", "output file path")
-	if err := fs.Parse(permuteFlags(fs, args)); err != nil {
-		return 2
+	if done, code := parseSubcommandFlags(fs, args, stdout, stderr); done {
+		return code
 	}
 	if !*useAPI {
 		fmt.Fprintln(stderr, "ledeslint convert requires --api")
@@ -974,7 +989,10 @@ type mcpError struct {
 	Message string `json:"message"`
 }
 
-const maxMCPMessageBytes = 16 << 20
+const (
+	maxMCPMessageBytes = 16 << 20
+	maxMCPHeaderBytes  = 8 * 1024
+)
 
 func readBoundedLine(r *bufio.Reader, maxBytes int) (string, error) {
 	var buf []byte
@@ -1007,6 +1025,9 @@ func readMCPMessage(r *bufio.Reader) ([]byte, bool, error) {
 			continue
 		}
 		if len(trimmed) >= 15 && strings.EqualFold(trimmed[:15], "Content-Length:") {
+			if len(line) > maxMCPHeaderBytes {
+				return nil, true, fmt.Errorf("MCP Content-Length header exceeds %d byte limit", maxMCPHeaderBytes)
+			}
 			lenStr := strings.TrimSpace(trimmed[15:])
 			n, convErr := strconv.Atoi(lenStr)
 			if convErr != nil || n < 0 || n > maxMCPMessageBytes {
@@ -1014,7 +1035,7 @@ func readMCPMessage(r *bufio.Reader) ([]byte, bool, error) {
 			}
 			// Drain remaining header lines until blank line.
 			for {
-				hLine, hErr := readBoundedLine(r, 64*1024)
+				hLine, hErr := readBoundedLine(r, maxMCPHeaderBytes)
 				if strings.TrimSpace(hLine) == "" {
 					break
 				}
@@ -1035,7 +1056,15 @@ func readMCPMessage(r *bufio.Reader) ([]byte, bool, error) {
 	}
 }
 
-func cmdMCP(stdin io.Reader, stdout, stderr io.Writer, httpClient *http.Client) int {
+func cmdMCP(args []string, stdin io.Reader, stdout, stderr io.Writer, httpClient *http.Client) int {
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	if done, code := parseSubcommandFlags(fs, args, stdout, stderr); done {
+		return code
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "usage: ledeslint mcp (unexpected extra argument %q)\n", fs.Arg(0))
+		return 2
+	}
 	reader := bufio.NewReaderSize(stdin, 64*1024)
 	enc := json.NewEncoder(stdout)
 	for {

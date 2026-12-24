@@ -269,3 +269,42 @@ func TestCLITrailingFlagsStrictErrorsAndProfileParity(t *testing.T) {
 		t.Fatalf("expected tymetrix360 WarnDatePeriod warning (exit 0), got code=%d out=%q", code, out.String())
 	}
 }
+
+func TestSubcommandHelpAndFmtAliasAndMCPTruncation(t *testing.T) {
+	subcmds := []string{"check", "fmt", "explain", "redact", "parse", "generate", "convert", "mcp"}
+	for _, sc := range subcmds {
+		var out, errBuf bytes.Buffer
+		code := run([]string{sc, "--help"}, strings.NewReader(""), &out, &errBuf, nil)
+		if code != 0 {
+			t.Fatalf("%s --help returned %d (stderr=%q)", sc, code, errBuf.String())
+		}
+		if out.Len() == 0 {
+			t.Fatalf("%s --help wrote nothing to stdout (stderr=%q)", sc, errBuf.String())
+		}
+	}
+
+	var out, errBuf bytes.Buffer
+	code := run([]string{"fmt", "--target", "98bi-v2"}, strings.NewReader(valid1998B), &out, &errBuf, nil)
+	if code != 0 || !strings.HasPrefix(out.String(), "LEDES98BI V2[]") {
+		t.Fatalf("fmt --target 98bi-v2 failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	// Truncated MCP Content-Length body must exit non-zero.
+	out.Reset()
+	errBuf.Reset()
+	trunc := "Content-Length: 100\r\n\r\n{\"jsonrpc\":\"2.0\"}"
+	if code := run([]string{"mcp"}, strings.NewReader(trunc), &out, &errBuf, nil); code == 0 {
+		t.Fatalf("expected non-zero exit on truncated MCP frame, got 0")
+	}
+	if !strings.Contains(errBuf.String(), "mcp read error") {
+		t.Fatalf("expected mcp read error on stderr, got %q", errBuf.String())
+	}
+
+	// Oversized Content-Length header line must fail cleanly.
+	out.Reset()
+	errBuf.Reset()
+	hugeHdr := "Content-Length: 10 " + strings.Repeat("X", 9000) + "\r\n\r\n{}"
+	if _, _, err := readMCPMessage(bufio.NewReader(strings.NewReader(hugeHdr))); err == nil {
+		t.Fatalf("expected error on oversized Content-Length header line")
+	}
+}
