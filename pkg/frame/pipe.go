@@ -227,6 +227,7 @@ func ParsePipeDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Documen
 		}
 	}
 	// Validate canonical header names and positional order.
+	headerMismatch := false
 	for i := 0; i < len(headers) && i < len(canonicalHeaders); i++ {
 		if dialect == Dialect98BIV2 && i == 51 && strings.EqualFold(headers[i], "MATTER_TAX_ID") {
 			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
@@ -240,6 +241,7 @@ func ParsePipeDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Documen
 			continue
 		}
 		if !strings.EqualFold(headers[i], canonicalHeaders[i]) {
+			headerMismatch = true
 			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
 				Severity: "error",
 				Code:     "ERR_MALFORMED_HEADER",
@@ -430,9 +432,27 @@ func ParsePipeDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Documen
 
 		if len(fields) > expectedCols {
 			tailCols := expectedCols - (descIdx + 1)
-			if tailCols >= 0 && len(fields) > descIdx+tailCols {
+			if headerMismatch || descIdx != descColIndex || tailCols < 5 || len(fields) <= descIdx+tailCols {
+				doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+					Severity: "error",
+					Code:     "ERR_ROW_TOO_MANY_COLUMNS",
+					Line:     ln.lineNum,
+					Message:  fmt.Sprintf("line %d has %d columns, expected %d", ln.lineNum, len(fields), expectedCols),
+				})
+				continue
+			}
+			if tailCols >= 5 && len(fields) > descIdx+tailCols {
 				// Anchor columns before descIdx and trailing tailCols columns to isolate stray pipes inside LINE_ITEM_DESCRIPTION.
 				midEnd := len(fields) - tailCols
+				if midEnd+1 >= len(fields) {
+					doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+						Severity: "error",
+						Code:     "ERR_ROW_TOO_MANY_COLUMNS",
+						Line:     ln.lineNum,
+						Message:  fmt.Sprintf("line %d has %d columns, expected %d", ln.lineNum, len(fields), expectedCols),
+					})
+					continue
+				}
 				invDateAnchor := strings.TrimSpace(fields[0])
 				lineNumAnchor := strings.TrimSpace(fields[8])
 				typeAnchor := strings.ToUpper(strings.TrimSpace(fields[9]))
@@ -1138,16 +1158,23 @@ func FormatPipeDocument(doc *Document, target Dialect) ([]byte, error) {
 			buf.WriteString(trimmed)
 			return
 		}
-		trimmed = strings.ReplaceAll(trimmed, "\x00", "")
-		trimmed = strings.ReplaceAll(trimmed, "|", " ")
-		trimmed = strings.ReplaceAll(trimmed, "\r", " ")
-		trimmed = strings.ReplaceAll(trimmed, "\n", " ")
-		for strings.Contains(trimmed, "[]") {
-			trimmed = strings.ReplaceAll(trimmed, "[]", "")
-		}
 		cleaned, _, _, _ := ScanAndRepairEncoding([]byte(trimmed), true)
-		trimmed = string(cleaned)
-		buf.WriteString(strings.TrimSpace(trimmed))
+		stack := make([]byte, 0, len(cleaned))
+		for i := 0; i < len(cleaned); i++ {
+			b := cleaned[i]
+			if b == 0 {
+				continue
+			}
+			if b == '|' || b == '\r' || b == '\n' {
+				b = ' '
+			}
+			if b == ']' && len(stack) > 0 && stack[len(stack)-1] == '[' {
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			stack = append(stack, b)
+		}
+		buf.Write(bytes.TrimSpace(stack))
 	}
 
 	totalLinesEstimate := 0

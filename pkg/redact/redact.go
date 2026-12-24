@@ -121,17 +121,17 @@ func RedactNarrative(salt, desc string) string {
 		i = j
 
 		// Strip trailing ; , . (unless tok is a sub-time marker like (0.8) or ends with ).)
-		trail := ""
-		core := tok
-		for len(core) > 0 {
-			last := core[len(core)-1]
+		cut := len(tok)
+		for cut > 0 {
+			last := tok[cut-1]
 			if last == ';' || last == ',' || last == '.' {
-				trail = string(last) + trail
-				core = core[:len(core)-1]
+				cut--
 			} else {
 				break
 			}
 		}
+		core := tok[:cut]
+		trail := tok[cut:]
 
 		if core == "" {
 			out.WriteString(trail)

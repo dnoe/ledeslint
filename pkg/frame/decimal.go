@@ -166,9 +166,34 @@ func parseDecimalScaled(raw string, scale int, strictPrecision bool) (int64, err
 }
 
 // FormatDecimalScaled formats a scaled int64 value with fixed fractional width.
+// Scales outside [1, 18] are safely handled without uint64 overflow, divide-by-zero, or unbounded loops.
 func FormatDecimalScaled(val int64, scale int) string {
 	if scale <= 0 {
 		return strconv.FormatInt(val, 10)
+	}
+	if scale > 18 {
+		scale = 18
+	}
+	var pow10 = [19]uint64{
+		1,
+		10,
+		100,
+		1_000,
+		10_000,
+		100_000,
+		1_000_000,
+		10_000_000,
+		100_000_000,
+		1_000_000_000,
+		10_000_000_000,
+		100_000_000_000,
+		1_000_000_000_000,
+		10_000_000_000_000,
+		100_000_000_000_000,
+		1_000_000_000_000_000,
+		10_000_000_000_000_000,
+		100_000_000_000_000_000,
+		1_000_000_000_000_000_000,
 	}
 	neg := val < 0
 	var mag uint64
@@ -177,26 +202,11 @@ func FormatDecimalScaled(val int64, scale int) string {
 	} else {
 		mag = uint64(val)
 	}
-	if scale > 9 {
-		pow := uint64(1)
-		for i := 0; i < scale; i++ {
-			pow *= 10
-		}
-		whole := mag / pow
-		frac := mag % pow
-		if neg {
-			return fmt.Sprintf("-%d.%0*d", whole, scale, frac)
-		}
-		return fmt.Sprintf("%d.%0*d", whole, scale, frac)
-	}
-	pow := uint64(1)
-	for i := 0; i < scale; i++ {
-		pow *= 10
-	}
+	pow := pow10[scale]
 	whole := mag / pow
 	frac := mag % pow
 
-	var stackBuf [32]byte
+	var stackBuf [48]byte
 	b := stackBuf[:0]
 	if neg {
 		b = append(b, '-')

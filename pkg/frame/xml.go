@@ -170,6 +170,17 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 	var matterStartIdx int
 
 	maxInv, maxLines := EffectiveLimits(opts)
+	maxSubElems := maxLines * 4
+	if maxSubElems < 16 {
+		maxSubElems = 16
+	}
+	if maxSubElems > 400000 {
+		maxSubElems = 400000
+	}
+	totalTaxElems := 0
+	totalAdjElems := 0
+	totalExtElems := 0
+	totalRegElems := 0
 	totalLineItems := 0
 
 	addDecimalErrAt := func(line int, field, rawVal string, err error) {
@@ -703,6 +714,10 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 					}
 				}
 			case "tax", "tax_tier_detail":
+				totalTaxElems++
+				if totalTaxElems > maxSubElems {
+					return nil, fmt.Errorf("%w: tax element count exceeds maximum (%d)", ErrPayloadTooLarge, maxSubElems)
+				}
 				inTax = true
 				curTax = pendingLineTax{}
 			case "tk", "timekeeper":
@@ -791,6 +806,10 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 			case curExt != nil && inExtendData && name == "extend_data":
 				inExtendData = false
 				if curExtDataName != "" || curExtDataValue != "" {
+					totalExtElems++
+					if totalExtElems > maxSubElems {
+						return nil, fmt.Errorf("%w: extend_data count exceeds maximum (%d)", ErrPayloadTooLarge, maxSubElems)
+					}
 					curExtItems = append(curExtItems, ExtendHeader{
 						Vendor:   curExt.Vendor,
 						App:      curExt.App,
@@ -827,8 +846,9 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 					doc.Dialect = DialectXML21
 				}
 				if curInv != nil && val != "" {
-					if len(curInv.RegulatoryStatements) >= maxLines {
-						return nil, fmt.Errorf("%w: regulatory_statement count exceeds maximum (%d)", ErrPayloadTooLarge, maxLines)
+					totalRegElems++
+					if totalRegElems > maxSubElems {
+						return nil, fmt.Errorf("%w: regulatory_statement count exceeds maximum (%d)", ErrPayloadTooLarge, maxSubElems)
 					}
 					curInv.RegulatoryStatements = append(curInv.RegulatoryStatements, val)
 				}
@@ -977,6 +997,10 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 					curLineMeta.baseLine = lineNo
 				case "adjustment_amount", "line_item_adjustment_amount", "item_disc_cred_amount", "disc_cred_amount", "inv_disc_cred_amount", "matter_disc_cred_amount", "adj_amount", "discount":
 					if val != "" {
+						totalAdjElems++
+						if totalAdjElems > maxSubElems {
+							return nil, fmt.Errorf("%w: adjustment element count exceeds maximum (%d)", ErrPayloadTooLarge, maxSubElems)
+						}
 						curLineMeta.adjRaws = append(curLineMeta.adjRaws, pendingAmt{raw: val, field: name, line: lineNo})
 					}
 				case "total_amount", "line_item_total":

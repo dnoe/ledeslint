@@ -852,3 +852,78 @@ func TestIsBlockBilledSharedDetector(t *testing.T) {
 		t.Fatalf("expected block-billing detection on statutory section numbers")
 	}
 }
+
+func TestHardeningScalePanicsAndDoS(t *testing.T) {
+	// 1. FormatDecimalScaled must never panic, wrap, or spin on extreme scales.
+	for _, sc := range []int{-5, 0, 2, 18, 19, 64, 1 << 30} {
+		got := FormatDecimalScaled(12345, sc)
+		if got == "" {
+			t.Fatalf("FormatDecimalScaled(12345, %d) returned empty string", sc)
+		}
+	}
+
+	// 2. Reordered pipe header with LINE_ITEM_DESCRIPTION in the last column + extra '|' must not panic.
+	reordered := append([]string(nil), Headers1998B...)
+	reordered[18], reordered[23] = reordered[23], reordered[18]
+	pipe := "LEDES1998B[]\n" + strings.Join(reordered, "|") + "[]\n" +
+		strings.Repeat("x|", 26) + "tail[]\n"
+	doc, err := Parse([]byte(pipe), ParseOptions{})
+	if err != nil {
+		t.Fatalf("unexpected parse error on reordered pipe: %v", err)
+	}
+	hasMalformed := false
+	hasTooMany := false
+	for _, d := range doc.Diagnostics {
+		if d.Code == "ERR_MALFORMED_HEADER" {
+			hasMalformed = true
+		}
+		if d.Code == "ERR_ROW_TOO_MANY_COLUMNS" {
+			hasTooMany = true
+		}
+	}
+	if !hasMalformed || !hasTooMany {
+		t.Fatalf("expected ERR_MALFORMED_HEADER and ERR_ROW_TOO_MANY_COLUMNS, got %+v", doc.Diagnostics)
+	}
+
+	// 3. 256 KiB nested "[[" + "]]" description in FormatPipeDocument runs in O(N).
+	nested := strings.Repeat("[", 64*1024) + strings.Repeat("]", 64*1024)
+	nestDoc := &Document{
+		Dialect: Dialect1998B,
+		Invoices: []Invoice{{
+			InvoiceNumber:      "INV-NEST",
+			InvoiceDate:        "2026-11-30",
+			BillingStartDate:   "2026-11-01",
+			BillingEndDate:     "2026-11-30",
+			Currency:           "USD",
+			MinorScale:         2,
+			ClientID:           "C1",
+			LawFirmID:          "LF1",
+			LawFirmMatterID:    "M1",
+			ReportedTotalMinor: 10000,
+			LineItems: []LineItem{{
+				LineNumber:         1,
+				Type:               "F",
+				Date:               "2026-11-15",
+				UnitsE4:            10000,
+				RateE4:             1000000,
+				ReportedTotalMinor: 10000,
+				ComputedTotalMinor: 10000,
+				Description:        nested,
+			}},
+		}},
+	}
+	if out, err := Format(nestDoc, Dialect1998B); err != nil || bytes.Contains(out, []byte("[][]")) {
+		t.Fatalf("Format nested brackets failed: err=%v len=%d", err, len(out))
+	}
+
+	// 4. Adversarial XML <tax/> flood fails fast with ErrPayloadTooLarge.
+	var xmlBuf strings.Builder
+	xmlBuf.WriteString(`<?xml version="1.0"?><ledesxmlebilling2.1 xmlns="http://www.ledes.org/ledes21.xsd" version="2.1"><firm><lf_id>LF1</lf_id><client><cl_id>CL1</cl_id><invoice><invoice_info><inv_id>INV1</inv_id><inv_date>2026-11-30</inv_date><inv_start_date>2026-11-01</inv_start_date><inv_end_date>2026-11-30</inv_end_date><inv_currency>USD</inv_currency><inv_net_total>100.00</inv_net_total><inv_tax_total>0.00</inv_tax_total><inv_total_net_due>100.00</inv_total_net_due></invoice_info><matter><lf_matter_id>M1</lf_matter_id><fee><line_item_number>1</line_item_number><charge_date>2026-11-15</charge_date><tk_id>T1</tk_id><tk_level>PT</tk_level><units>1.0000</units><rate>100.0000</rate><total_amount>100.00</total_amount>`)
+	for i := 0; i < 64; i++ {
+		xmlBuf.WriteString(`<tax><tx_rate>0</tx_rate><tx_amt>0</tx_amt></tax>`)
+	}
+	xmlBuf.WriteString(`</fee></matter></invoice></client></firm></ledesxmlebilling2.1>`)
+	if _, err := Parse([]byte(xmlBuf.String()), ParseOptions{MaxInvoices: 1, MaxLineItems: 1}); err == nil || !strings.Contains(err.Error(), "ERR_PAYLOAD_TOO_LARGE") {
+		t.Fatalf("expected ErrPayloadTooLarge on <tax/> flood, got %v", err)
+	}
+}

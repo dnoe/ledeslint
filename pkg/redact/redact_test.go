@@ -192,3 +192,12 @@ func TestRedactParenthesizedNumbersMultilineExtendHeadersAndRandomSalt(t *testin
 		}
 	}
 }
+
+func TestRedactNarrativeTrailingPunctuationLinear(t *testing.T) {
+	// 256 KiB single punctuation run must complete in linear time without quadratic allocation.
+	input := "word" + strings.Repeat(".,", 128*1024)
+	out := RedactNarrative("fixed", input)
+	if !strings.HasSuffix(out, ".,") {
+		t.Fatalf("expected trailing punctuation preserved, got tail %q", out)
+	}
+}
