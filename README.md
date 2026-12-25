@@ -33,7 +33,7 @@ Validate LEDES 1998B, 98BI, 98BI V2, and XML 2.0/2.1 invoices directly in GitHub
 | Input | Required | Default | Description |
 | --- | --- | --- | --- |
 | `files` | Yes | — | Newline- or space-separated file paths, directories, or globs |
-| `profile` | No | `""` | Optional portal OCG profile (`standard`, `legaltracker`, `counsellink`, `tymetrix360`, `brightflag`) |
+| `profile` | No | `""` | Optional portal OCG profile (`standard`, `legaltracker`, `counsellink`, `tymetrix360`, `brightflag`, `simplelegal`, `onit`, `collaborati`, `legalx`) |
 | `rounding` | No | `""` | Optional rounding mode (`half_up` or `half_even`) |
 | `strict-utbms` | No | `"false"` | Require UTBMS task/activity/expense codes on all fee/expense lines |
 | `extra-args` | No | `""` | Additional flags passed to `ledeslint check` (e.g. `--repair mojibake,pipes`) |
@@ -103,7 +103,7 @@ ledesconform --base-url https://api.ledeshook.dev --profile all --require-auth
   - UTBMS task/activity/expense dictionary (`pkg/utbms`), fee/expense cross-contamination checks, and privilege-safe deterministic redaction (`pkg/redact`).
   - Offline CI/CD via `dnoe/ledeslint@v0`, local `ledeslint mcp` stdio JSON-RPC 2.0 server, and `ledesconform --offline` golden fixture suite.
 - **Hosted SaaS API ([`ledeshook.dev`](https://ledeshook.dev), `--api` commands):**
-  - Portal-specific Outside Counsel Guidelines (OCG) enforcement profiles (`legaltracker`, `counsellink`, `tymetrix360`, `brightflag`), managed API keys, spend-cap enforcement (`X-Spend-Cap-USD`), `@in.ledeshook.dev` zero-disk SMTP-to-webhook intake, and hosted `/v1/parse`, `/v1/generate`, `/v1/convert` endpoints.
+  - Portal-specific Outside Counsel Guidelines (OCG) enforcement profiles (`legaltracker`, `counsellink`, `tymetrix360`, `brightflag`, `simplelegal`, `onit`, `collaborati`, `legalx`), managed API keys, spend-cap enforcement (`X-Spend-Cap-USD`), `@in.ledeshook.dev` zero-disk SMTP-to-webhook intake, and hosted `/v1/parse`, `/v1/generate`, `/v1/convert`, `/v1/autofix` endpoints.
   - **Pricing:** `$0/mo` Sandbox (50 units/mo); `$49/mo` or `$490/yr` Metered Pro (500 units/mo incl. + `$0.04 -> $0.02 -> $0.01`, single-organization commercial use); `$249/mo` or `$2,490/yr` Platform/OEM (10,000 units/mo incl. + multi-tenant SaaS & OEM white-label embedding, `$0/yr` royalties). See [ledeshook.dev/terms](https://ledeshook.dev/terms) for full licensing terms.
 
 ## LEDES & Portal Reference Guides (`ledeshook.dev/docs`)

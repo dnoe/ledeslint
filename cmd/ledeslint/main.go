@@ -274,8 +274,56 @@ func resolveCheckProfile(raw string) (checkProfile, error) {
 			CheckVagueNarrative: true,
 			CheckDuplicates:     true,
 		}, nil
+	case "simplelegal", "sl":
+		return checkProfile{
+			ID:                   "simplelegal",
+			Name:                 "SimpleLegal (Onit)",
+			RequireUTBMS:         true,
+			StrictDatePeriod:     true,
+			RequireIFIEZeroUnits: true,
+			CheckTenthHours:      true,
+			CheckBlockBilling:    true,
+			CheckVagueNarrative:  true,
+			CheckDuplicates:      true,
+		}, nil
+	case "onit", "onitelm":
+		return checkProfile{
+			ID:                  "onit",
+			Name:                "Onit Enterprise Legal Management",
+			RequireUTBMS:        true,
+			StrictDatePeriod:    true,
+			RequireIFIEOneUnit:  true,
+			CheckTenthHours:     true,
+			CheckBlockBilling:   true,
+			CheckVagueNarrative: true,
+			CheckDuplicates:     true,
+		}, nil
+	case "collaborati", "mitratech", "collab":
+		return checkProfile{
+			ID:                  "collaborati",
+			Name:                "Mitratech Collaborati",
+			RequireUTBMS:        true,
+			StrictDatePeriod:    true,
+			RequireIFIEOneUnit:  true,
+			CheckTenthHours:     true,
+			CheckBlockBilling:   true,
+			CheckVagueNarrative: true,
+			CheckDuplicates:     true,
+		}, nil
+	case "legalx", "bottomline", "bottomlinelegalx":
+		return checkProfile{
+			ID:                   "legalx",
+			Name:                 "Bottomline Legal-X",
+			RequireUTBMS:         true,
+			WarnDatePeriod:       true,
+			RequireIFIEZeroUnits: true,
+			CheckTenthHours:      true,
+			CheckBlockBilling:    true,
+			CheckVagueNarrative:  true,
+			CheckDuplicates:      true,
+		}, nil
 	default:
-		return checkProfile{}, fmt.Errorf("unknown profile %q (expected standard, legaltracker, counsellink, tymetrix360, or brightflag)", raw)
+		return checkProfile{}, fmt.Errorf("unknown profile %q (expected standard, legaltracker, counsellink, tymetrix360, brightflag, simplelegal, onit, collaborati, or legalx)", raw)
 	}
 }
 
@@ -459,7 +507,7 @@ func cmdCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("check", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	jsonOut := fs.Bool("json", false, "output JSON diagnostics")
-	profileFlag := fs.String("profile", "standard", "portal profile (standard, legaltracker, counsellink, tymetrix360, brightflag)")
+	profileFlag := fs.String("profile", "standard", "portal profile (standard, legaltracker, counsellink, tymetrix360, brightflag, simplelegal, onit, collaborati, legalx)")
 	roundingFlag := fs.String("rounding", "half_up", "rounding mode (half_up, half_even)")
 	repair := fs.String("repair", "none", "comma-separated repairs: mojibake,pipes,all,none")
 	strictUTBMS := fs.Bool("strict-utbms", false, "require UTBMS task/activity/expense codes on all F/E lines")
