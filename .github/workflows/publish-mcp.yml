@@ -71,7 +71,7 @@ jobs:
       - name: Install mcp-publisher (pinned version + SHA-256 verification)
         env:
           MCP_PUBLISHER_VERSION: v1.3.1
-          MCP_PUBLISHER_SHA256: "REPLACE_WITH_VERIFIED_SHA256_ON_NEXT_TAG"
+          MCP_PUBLISHER_SHA256: "53d8004c4477534b7016b04ee3e8d4d8f71d5d2bb6ea01c2caa97697a600df50"
         run: |
           set -euo pipefail
           URL="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz"

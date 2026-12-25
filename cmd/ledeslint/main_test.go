@@ -308,3 +308,40 @@ func TestSubcommandHelpAndFmtAliasAndMCPTruncation(t *testing.T) {
 		t.Fatalf("expected error on oversized Content-Length header line")
 	}
 }
+
+func TestCrossMatterDuplicateAndMCPRedactForce(t *testing.T) {
+	// Identical entries on distinct matters must NOT emit WARN_DUPLICATE_TIME_ENTRY.
+	twoMatters := "LEDES1998B[]\n" +
+		"INVOICE_DATE|INVOICE_NUMBER|CLIENT_ID|LAW_FIRM_MATTER_ID|INVOICE_TOTAL|BILLING_START_DATE|BILLING_END_DATE|INVOICE_DESCRIPTION|LINE_ITEM_NUMBER|EXP/FEE/INV_ADJ_TYPE|LINE_ITEM_NUMBER_OF_UNITS|LINE_ITEM_ADJUSTMENT_AMOUNT|LINE_ITEM_TOTAL|LINE_ITEM_DATE|LINE_ITEM_TASK_CODE|LINE_ITEM_EXPENSE_CODE|LINE_ITEM_ACTIVITY_CODE|TIMEKEEPER_ID|LINE_ITEM_DESCRIPTION|LAW_FIRM_ID|LINE_ITEM_UNIT_COST|TIMEKEEPER_NAME|TIMEKEEPER_CLASSIFICATION|CLIENT_MATTER_ID[]\n" +
+		"20261130|INV-1|CL-1|M-1|1000.00|20261101|20261130|Desc|1|F|1.0000|0.00|500.00|20261115|L310||A103|TK-1|Draft work item for matter.|LF-1|500.0000|J. Vance|PT|CM-1[]\n" +
+		"20261130|INV-1|CL-1|M-2|1000.00|20261101|20261130|Desc|2|F|1.0000|0.00|500.00|20261115|L310||A103|TK-1|Draft work item for matter.|LF-1|500.0000|J. Vance|PT|CM-2[]\n"
+	var out, errBuf bytes.Buffer
+	code := run([]string{"check", "--profile=legaltracker", "--json"}, strings.NewReader(twoMatters), &out, &errBuf, nil)
+	if code != 0 {
+		t.Fatalf("expected exit 0, got %d (out=%q err=%q)", code, out.String(), errBuf.String())
+	}
+	if strings.Contains(out.String(), "WARN_DUPLICATE_TIME_ENTRY") {
+		t.Fatalf("unexpected WARN_DUPLICATE_TIME_ENTRY across distinct matters: %s", out.String())
+	}
+
+	// MCP ledes_redact with force:true must scrub malformed raw numeric fields identically to CLI.
+	malformed := "LEDES1998B[]\n" +
+		"INVOICE_DATE|INVOICE_NUMBER|CLIENT_ID|LAW_FIRM_MATTER_ID|INVOICE_TOTAL|BILLING_START_DATE|BILLING_END_DATE|INVOICE_DESCRIPTION|LINE_ITEM_NUMBER|EXP/FEE/INV_ADJ_TYPE|LINE_ITEM_NUMBER_OF_UNITS|LINE_ITEM_ADJUSTMENT_AMOUNT|LINE_ITEM_TOTAL|LINE_ITEM_DATE|LINE_ITEM_TASK_CODE|LINE_ITEM_EXPENSE_CODE|LINE_ITEM_ACTIVITY_CODE|TIMEKEEPER_ID|LINE_ITEM_DESCRIPTION|LAW_FIRM_ID|LINE_ITEM_UNIT_COST|TIMEKEEPER_NAME|TIMEKEEPER_CLASSIFICATION|CLIENT_MATTER_ID[]\n" +
+		"20261130|INV-1|CL-1|M-1|BADNUM|20261101|20261130|Desc|1|F|1.0000|0.00|500.00|20261115|L310||A103|TK-1|Draft work item for John Doe.|LF-1|500.0000|J. Vance|PT|CM-1[]\n"
+	args, _ := json.Marshal(map[string]any{
+		"payload": malformed,
+		"salt":    "test-salt",
+		"force":   true,
+	})
+	res, rpcErr := executeMCPTool("ledes_redact", args, nil)
+	if rpcErr != nil {
+		t.Fatalf("unexpected rpcErr: %+v", rpcErr)
+	}
+	resJSON, _ := json.Marshal(res)
+	if strings.Contains(string(resJSON), "BADNUM") {
+		t.Fatalf("expected force:true MCP redact to scrub malformed raw numeric field BADNUM, got: %s", string(resJSON))
+	}
+	if strings.Contains(string(resJSON), "J. Vance") {
+		t.Fatalf("expected force:true MCP redact to scrub timekeeper name, got: %s", string(resJSON))
+	}
+}

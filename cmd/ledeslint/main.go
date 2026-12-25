@@ -21,7 +21,7 @@ import (
 )
 
 var (
-	version = "0.1.9"
+	version = "0.1.10"
 	commit  = "dev"
 )
 
@@ -417,8 +417,10 @@ func checkDocumentWithProfile(raw []byte, opts frame.ParseOptions, strictUTBMS b
 
 			if prof.CheckDuplicates && (upperType == "F" || upperType == "E") {
 				normDesc := strings.Join(strings.Fields(strings.ToLower(li.Description)), " ")
-				dupKey := fmt.Sprintf("%s|%s|%s|%d|%s|%s|%d|%s",
+				dupKey := fmt.Sprintf("%s|%s|%s|%s|%s|%d|%s|%s|%d|%s",
 					upperType,
+					strings.TrimSpace(li.LawFirmMatterID),
+					strings.TrimSpace(li.ClientMatterID),
 					strings.TrimSpace(li.TimekeeperID),
 					strings.TrimSpace(li.Date),
 					li.UnitsE4,
@@ -1288,7 +1290,7 @@ func executeMCPTool(name string, rawArgs json.RawMessage, _ *http.Client) (map[s
 			b, _ := json.Marshal(map[string]any{"ok": false, "diagnostics": doc.Diagnostics})
 			return mcpTextResult(string(b), true), nil
 		}
-		redDoc := redact.RedactDocument(doc, redact.Options{Salt: a.Salt})
+		redDoc := redact.RedactDocument(doc, redact.Options{Salt: a.Salt, Force: a.Force})
 		out, err := frame.Format(redDoc, doc.Dialect)
 		if err != nil {
 			return mcpTextResult("redact error: "+err.Error(), true), nil

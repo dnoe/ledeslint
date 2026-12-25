@@ -1,7 +1,7 @@
 FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS builder
 ARG TARGETOS=linux
 ARG TARGETARCH
-ARG VERSION=0.1.9
+ARG VERSION=0.1.10
 WORKDIR /src
 COPY . .
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/ledeslint ./cmd/ledeslint
