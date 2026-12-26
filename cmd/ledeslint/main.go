@@ -22,7 +22,7 @@ import (
 )
 
 var (
-	version = "0.1.11"
+	version = "0.1.12"
 	commit  = "dev"
 )
 
@@ -1402,7 +1402,11 @@ func executeMCPTool(name string, rawArgs json.RawMessage, _ *http.Client) (map[s
 		}
 		res, ok := utbms.Explain(a.Query)
 		if !ok {
-			return mcpTextResult("No UTBMS/LEDES dictionary match for "+a.Query, true), nil
+			q := a.Query
+			if len(q) > 64 {
+				q = q[:64] + "..."
+			}
+			return mcpTextResult("No UTBMS/LEDES dictionary match for "+q, true), nil
 		}
 		b, _ := json.MarshalIndent(res, "", "  ")
 		return mcpTextResult(string(b), false), nil

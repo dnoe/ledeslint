@@ -1176,7 +1176,7 @@ func FormatPipeDocument(doc *Document, target Dialect) ([]byte, error) {
 	needsSanitize := func(s string) bool {
 		for i := 0; i < len(s); i++ {
 			b := s[i]
-			if b == 0 || b == '|' || b == '\r' || b == '\n' || b >= 0x80 || (b == '[' && i+1 < len(s) && s[i+1] == ']') {
+			if b < 0x20 || b == 0x7f || b == '|' || b >= 0x80 || (b == '[' && i+1 < len(s) && s[i+1] == ']') {
 				return true
 			}
 		}
@@ -1193,10 +1193,10 @@ func FormatPipeDocument(doc *Document, target Dialect) ([]byte, error) {
 		stack := make([]byte, 0, len(cleaned))
 		for i := 0; i < len(cleaned); i++ {
 			b := cleaned[i]
-			if b == 0 {
+			if b == 0 || (b < 0x20 && b != '\t' && b != '\r' && b != '\n') || b == 0x7f {
 				continue
 			}
-			if b == '|' || b == '\r' || b == '\n' {
+			if b == '|' || b == '\t' || b == '\r' || b == '\n' {
 				b = ' '
 			}
 			if b == ']' && len(stack) > 0 && stack[len(stack)-1] == '[' {

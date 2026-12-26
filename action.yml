@@ -308,8 +308,9 @@ runs:
                 "| --- | --- | ---: | ---: | --- |",
             ]
             for path, status_cell, err_c, warn_c, detail in rows:
+                safe_path = str(path).replace("`", "\\`").replace("|", "\\|").replace("\n", " ")
                 safe_detail = str(detail).replace("|", "\\|").replace("\n", " ")
-                lines.append(f"| `{path}` | {status_cell} | {err_c} | {warn_c} | {safe_detail} |")
+                lines.append(f"| `{safe_path}` | {status_cell} | {err_c} | {warn_c} | {safe_detail} |")
             lines.extend([
                 "",
                 "<sub>Offline check by [ledeslint](https://github.com/dnoe/ledeslint) · Need hosted OCG profiles, dialect conversion, or email-to-webhook intake? See [ledeshook.dev](https://ledeshook.dev).</sub>",
