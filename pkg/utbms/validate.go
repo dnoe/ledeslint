@@ -88,7 +88,7 @@ func ValidateLineCodesWithTimekeeper(adjType, taskCode, activityCode, expenseCod
 					Severity: "error",
 					Code:     "ERR_UTBMS_TYPE_MISMATCH",
 					Field:    "LINE_ITEM_TASK_CODE",
-					Message:  "fee line ('F') missing required UTBMS task code (L/C/P/B/IP/PA/TR)",
+					Message:  "fee line ('F') missing required UTBMS task code (L/C/P/B/IP/PA/TM/TR)",
 				})
 			} else if !IsTaskCode(task) && !strings.HasPrefix(task, "E") {
 				issues = append(issues, CodeIssue{
@@ -103,7 +103,7 @@ func ValidateLineCodesWithTimekeeper(adjType, taskCode, activityCode, expenseCod
 					Severity: "error",
 					Code:     "ERR_UTBMS_TYPE_MISMATCH",
 					Field:    "LINE_ITEM_ACTIVITY_CODE",
-					Message:  "fee line ('F') missing required UTBMS activity code (A101-A111)",
+					Message:  "fee line ('F') missing required UTBMS activity code (A101-A114)",
 				})
 			} else if !IsActivityCode(act) {
 				issues = append(issues, CodeIssue{
@@ -163,7 +163,7 @@ func ValidateLineCodesWithTimekeeper(adjType, taskCode, activityCode, expenseCod
 					Severity: "error",
 					Code:     "ERR_UTBMS_TYPE_MISMATCH",
 					Field:    "LINE_ITEM_EXPENSE_CODE",
-					Message:  "expense line ('E') missing required UTBMS expense code (E101-E124)",
+					Message:  "expense line ('E') missing required UTBMS expense code (E101-E131)",
 				})
 			}
 		} else if !IsExpenseCode(exp) {

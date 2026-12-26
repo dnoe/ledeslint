@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
@@ -296,6 +297,65 @@ func isAbbreviation(tok, core string) bool {
 	return false
 }
 
+func isAllowedChargeType(s string) bool {
+	switch strings.ToUpper(strings.TrimSpace(s)) {
+	case "", "F", "U", "T", "E", "C", "D":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAllowedSingleTaxType(s string) bool {
+	switch strings.ToUpper(strings.TrimSpace(s)) {
+	case "", "VAT", "GST", "HST", "PST", "QST", "SALES", "USE", "STATE", "CITY",
+		"COUNTY", "LOCAL", "FEDERAL", "PROVINCIAL", "WHT", "IVA", "TVA", "MWST",
+		"UST", "IGST", "CGST", "SGST", "CT", "JCT", "NONE", "EXEMPT", "OTHER",
+		"Z", "S", "E", "O", "TX", "TAX":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAllowedTaxType(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return true
+	}
+	for _, part := range strings.Split(trimmed, "+") {
+		if !isAllowedSingleTaxType(part) {
+			return false
+		}
+	}
+	return true
+}
+
+func (opts Options) scrubLine(salt string, li frame.LineItem) frame.LineItem {
+	rLi := li
+	if !isAllowedChargeType(rLi.ChargeType) {
+		rLi.ChargeType = maskID(salt, "charge_type", "CHG", rLi.ChargeType)
+	}
+	if !isAllowedTaxType(rLi.TaxType) {
+		rLi.TaxType = maskID(salt, "tax_type", "TAXTYPE", rLi.TaxType)
+	}
+	if len(li.Taxes) > 0 {
+		rLi.Taxes = make([]frame.LineTax, len(li.Taxes))
+		for k, lt := range li.Taxes {
+			rLt := lt
+			if !isAllowedTaxType(rLt.Type) {
+				rLt.Type = maskID(salt, "tax_type", "TAXTYPE", rLt.Type)
+			}
+			if opts.Force {
+				rLt.RateRaw = ""
+				rLt.TotalRaw = ""
+			}
+			rLi.Taxes[k] = rLt
+		}
+	}
+	return rLi
+}
+
 func isNeutralConnector(w string) bool {
 	switch w {
 	case "to", "for", "of", "in", "on", "with", "and", "or", "re", "re:", "per", "by", "from", "the", "a", "an", "as", "at":
@@ -389,7 +449,7 @@ func RedactDocument(doc *frame.Document, opts Options) *frame.Document {
 
 		rInv.LineItems = make([]frame.LineItem, len(inv.LineItems))
 		for j, li := range inv.LineItems {
-			rLi := li
+			rLi := opts.scrubLine(opts.Salt, li)
 			rLi.LawFirmMatterID = maskID(opts.Salt, "lf_matter_id", "LFM", li.LawFirmMatterID)
 			rLi.ClientMatterID = maskID(opts.Salt, "cl_matter_id", "CLM", li.ClientMatterID)
 			rLi.TimekeeperID = maskID(opts.Salt, "tk_id", "TK", li.TimekeeperID)
@@ -432,6 +492,17 @@ func Redact(raw []byte, opts Options) ([]byte, error) {
 	})
 	if err != nil {
 		return nil, err
+	}
+	if !opts.Force {
+		errCount := 0
+		for _, d := range doc.Diagnostics {
+			if d.Severity == "error" {
+				errCount++
+			}
+		}
+		if errCount > 0 {
+			return nil, fmt.Errorf("cannot redact document with %d validation error(s); fix errors or pass Force: true", errCount)
+		}
 	}
 	redacted := RedactDocument(doc, opts)
 	return frame.Format(redacted, doc.Dialect)

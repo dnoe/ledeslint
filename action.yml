@@ -11,7 +11,7 @@ inputs:
     description: "Newline- or space-separated file paths, directories, or globs to lint."
     required: true
   profile:
-    description: "Optional portal OCG profile: standard, legaltracker, counsellink, tymetrix360, or brightflag."
+    description: "Optional portal OCG profile: standard, legaltracker, counsellink, tymetrix360, brightflag, simplelegal, onit, collaborati, or legalx."
     required: false
     default: ""
   rounding:

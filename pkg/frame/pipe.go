@@ -3,6 +3,7 @@ package frame
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -366,11 +367,12 @@ func ParsePipeDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Documen
 			var acc strings.Builder
 			acc.Grow(len(trimmed) + 128)
 			acc.WriteString(trimmed)
+			accPipes := strings.Count(trimmed, "|")
+			accEndsBrackets := strings.HasSuffix(trimmed, "[]")
 			joined := 1
-			terminated := strings.HasSuffix(trimmed, "[]")
+			terminated := accEndsBrackets
 			for joined < maxMultilineJoinLines && acc.Len() < maxMultilineRecordBytes {
-				curAcc := acc.String()
-				if strings.HasSuffix(curAcc, "[]") && strings.Count(curAcc, "|") >= expectedCols-1 {
+				if accEndsBrackets && accPipes >= expectedCols-1 {
 					terminated = true
 					break
 				}
@@ -382,23 +384,26 @@ func ParsePipeDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Documen
 				if nxtTrimmed == "" {
 					continue
 				}
+				nxtPipes := strings.Count(nxtTrimmed, "|")
+				nxtEndsBrackets := strings.HasSuffix(nxtTrimmed, "[]")
 				// Stop joining before swallowing a subsequent LEDES row:
-				// if curAcc already ends with "[]", it is a terminated (possibly short) row — never join across [].
+				// if acc already ends with "[]", it is a terminated (possibly short) row — never join across [].
 				// Otherwise stop if nxt starts a new row or is itself a complete []-terminated row.
-				if strings.HasSuffix(curAcc, "[]") ||
-					(strings.Count(curAcc, "|") >= expectedCols-1 &&
-						(looksLikeRowStart(nxtTrimmed) || (strings.HasSuffix(nxtTrimmed, "[]") && strings.Count(nxtTrimmed, "|") >= expectedCols-1))) ||
+				if accEndsBrackets ||
+					(accPipes >= expectedCols-1 &&
+						(looksLikeRowStart(nxtTrimmed) || (nxtEndsBrackets && nxtPipes >= expectedCols-1))) ||
 					looksLikeRowStart(nxtTrimmed) {
 					nxtCopy := nxt
 					pushback = &nxtCopy
 					break
 				}
-				// Strip an embedded "[]" only if it wasn't at the end of a complete row, wait: preserve content inside description
 				acc.WriteByte(' ')
 				acc.WriteString(nxtTrimmed)
+				accPipes += nxtPipes
+				accEndsBrackets = nxtEndsBrackets
 				joined++
-				terminated = strings.HasSuffix(nxtTrimmed, "[]")
-				if terminated && strings.Count(acc.String(), "|") >= expectedCols-1 {
+				terminated = accEndsBrackets
+				if terminated && accPipes >= expectedCols-1 {
 					break
 				}
 			}
@@ -759,7 +764,20 @@ func ParsePipeDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Documen
 			}
 			if rawCurrency != "" {
 				if snap.currency == "" {
-					snap.currency = rawCurrency
+					newScale := CurrencyMinorScale(rawCurrency)
+					if newScale != doc.Invoices[invIdx].MinorScale {
+						snap.conflictMap["INVOICE_CURRENCY"] = true
+						doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+							Severity: "error",
+							Code:     "ERR_HEADER_SUM_MISMATCH",
+							Line:     ln.lineNum,
+							Field:    "INVOICE_CURRENCY",
+							Message:  fmt.Sprintf("invoice %s switches INVOICE_CURRENCY from blank (default USD scale %d) to %q (scale %d) on row %d", invNum, doc.Invoices[invIdx].MinorScale, rawCurrency, newScale, ln.lineNum),
+						})
+					} else {
+						snap.currency = rawCurrency
+						doc.Invoices[invIdx].Currency = rawCurrency
+					}
 				} else {
 					checkConsistent("INVOICE_CURRENCY", snap.currency, rawCurrency)
 				}
@@ -819,8 +837,19 @@ func ParsePipeDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Documen
 				}
 				rowTaxCurScale = CurrencyMinorScale(rowTaxCur)
 				if snap.taxCurrency == "" {
-					snap.taxCurrency = rowTaxCur
-					doc.Invoices[invIdx].InvoiceTaxCurrency = rowTaxCur
+					if snap.headerTax != "" && rowTaxCurScale != doc.Invoices[invIdx].MinorScale {
+						snap.conflictMap["INVOICE_TAX_CURRENCY"] = true
+						doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+							Severity: "error",
+							Code:     "ERR_HEADER_SUM_MISMATCH",
+							Line:     ln.lineNum,
+							Field:    "INVOICE_TAX_CURRENCY",
+							Message:  fmt.Sprintf("invoice %s switches INVOICE_TAX_CURRENCY from blank (scale %d) to %q (scale %d) on row %d", invNum, doc.Invoices[invIdx].MinorScale, rowTaxCur, rowTaxCurScale, ln.lineNum),
+						})
+					} else {
+						snap.taxCurrency = rowTaxCur
+						doc.Invoices[invIdx].InvoiceTaxCurrency = rowTaxCur
+					}
 				} else {
 					checkConsistent("INVOICE_TAX_CURRENCY", snap.taxCurrency, rowTaxCur)
 				}
@@ -1218,10 +1247,24 @@ func FormatPipeDocument(doc *Document, target Dialect) ([]byte, error) {
 		for _, li := range inv.LineItems {
 			lineNet := li.ReportedTotalMinor
 			if li.TaxInclusive {
-				lineNet -= li.TaxTotalMinor
+				if li.TaxTotalMinor == math.MinInt64 {
+					return nil, fmt.Errorf("%w: invoice %q line net overflows int64", ErrPayloadTooLarge, inv.InvoiceNumber)
+				}
+				var ok bool
+				lineNet, ok = AddInt64Checked(lineNet, -li.TaxTotalMinor)
+				if !ok {
+					return nil, fmt.Errorf("%w: invoice %q line net overflows int64", ErrPayloadTooLarge, inv.InvoiceNumber)
+				}
 			}
-			computedNet += lineNet
-			computedTax += li.TaxTotalMinor
+			var ok bool
+			computedNet, ok = AddInt64Checked(computedNet, lineNet)
+			if !ok {
+				return nil, fmt.Errorf("%w: invoice %q net total overflows int64", ErrPayloadTooLarge, inv.InvoiceNumber)
+			}
+			computedTax, ok = AddInt64Checked(computedTax, li.TaxTotalMinor)
+			if !ok {
+				return nil, fmt.Errorf("%w: invoice %q tax total overflows int64", ErrPayloadTooLarge, inv.InvoiceNumber)
+			}
 		}
 		invNet := inv.ComputedNetMinor
 		if invNet == 0 && len(inv.LineItems) > 0 {
@@ -1236,12 +1279,18 @@ func FormatPipeDocument(doc *Document, target Dialect) ([]byte, error) {
 		invTot := inv.ReportedTotalMinor
 		if invTot == 0 && inv.ReportedTotalRaw == "" && len(inv.LineItems) > 0 {
 			if targetTaxInclusive {
-				invTot = invNet + invTax
+				var ok bool
+				invTot, ok = AddInt64Checked(invNet, invTax)
+				if !ok {
+					return nil, fmt.Errorf("%w: invoice %q total overflows int64", ErrPayloadTooLarge, inv.InvoiceNumber)
+				}
 			} else {
 				invTot = invNet
 			}
-		} else if !targetTaxInclusive && invTax != 0 && invTot == invNet+invTax {
-			invTot = invNet
+		} else if !targetTaxInclusive && invTax != 0 {
+			if sum, ok := AddInt64Checked(invNet, invTax); ok && invTot == sum {
+				invTot = invNet
+			}
 		}
 		invTotStr := FormatMinor(invTot, ms)
 		invTaxStr := FormatMinor(invTax, ms)
@@ -1298,11 +1347,22 @@ func FormatPipeDocument(doc *Document, target Dialect) ([]byte, error) {
 				if li.TaxInclusive {
 					outLineMinor = li.ReportedTotalMinor
 				} else {
-					outLineMinor = li.ReportedTotalMinor + li.TaxTotalMinor
+					var ok bool
+					outLineMinor, ok = AddInt64Checked(li.ReportedTotalMinor, li.TaxTotalMinor)
+					if !ok {
+						return nil, fmt.Errorf("%w: invoice %q line total overflows int64", ErrPayloadTooLarge, inv.InvoiceNumber)
+					}
 				}
 			} else {
 				if li.TaxInclusive {
-					outLineMinor = li.ReportedTotalMinor - li.TaxTotalMinor
+					if li.TaxTotalMinor == math.MinInt64 {
+						return nil, fmt.Errorf("%w: invoice %q line net overflows int64", ErrPayloadTooLarge, inv.InvoiceNumber)
+					}
+					var ok bool
+					outLineMinor, ok = AddInt64Checked(li.ReportedTotalMinor, -li.TaxTotalMinor)
+					if !ok {
+						return nil, fmt.Errorf("%w: invoice %q line net overflows int64", ErrPayloadTooLarge, inv.InvoiceNumber)
+					}
 				} else {
 					outLineMinor = li.ReportedTotalMinor
 				}

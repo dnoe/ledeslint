@@ -35,7 +35,8 @@ func hasPrefixFoldASCII(b []byte, lowerTarget string) bool {
 }
 
 // ScanXMLFirewall inspects XML bytes at byte 0 to block UTF-16 BOMs, NUL bytes,
-// and <!DOCTYPE / <!ENTITY declarations using a zero-allocation streaming scan.
+// <!DOCTYPE / <!ENTITY declarations, and oversized attributes/text nodes using a
+// zero-allocation streaming scan before encoding/xml.Decoder.Token() runs.
 // Comments (<!-- ... -->) and CDATA sections (<![CDATA[ ... ]]>) are skipped so
 // literal documentation text inside narratives does not trigger false positives.
 func ScanXMLFirewall(raw []byte) error {
@@ -43,10 +44,24 @@ func ScanXMLFirewall(raw []byte) error {
 		return ErrUnknownDialect
 	}
 	trimmed, _ := StripBOM(raw)
+	isWS := func(c byte) bool {
+		return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+	}
+	charRun := 0
 	for i := 0; i < len(trimmed); {
 		idx := bytes.IndexByte(trimmed[i:], '<')
 		if idx < 0 {
+			charRun += len(trimmed) - i
+			if charRun > MaxXMLTokenSize {
+				return fmt.Errorf("ERR_XML_TOKEN_TOO_LARGE: character data exceeds %d bytes", MaxXMLTokenSize)
+			}
 			return nil
+		}
+		if idx > 0 {
+			charRun += idx
+			if charRun > MaxXMLTokenSize {
+				return fmt.Errorf("ERR_XML_TOKEN_TOO_LARGE: character data exceeds %d bytes", MaxXMLTokenSize)
+			}
 		}
 		pos := i + idx
 		rest := trimmed[pos:]
@@ -64,14 +79,134 @@ func ScanXMLFirewall(raw []byte) error {
 				if end < 0 {
 					return nil
 				}
+				charRun += end
+				if charRun > MaxXMLTokenSize {
+					return fmt.Errorf("ERR_XML_TOKEN_TOO_LARGE: character data exceeds %d bytes", MaxXMLTokenSize)
+				}
 				i = pos + 9 + end + 3
 				continue
 			}
 			if hasPrefixFoldASCII(rest, "<!doctype") || hasPrefixFoldASCII(rest, "<!entity") {
 				return ErrXMLDTDProhibited
 			}
+			// Skip other declarations (e.g., <!...)
+			charRun = 0
+			j := pos + 2
+			for j < len(trimmed) && trimmed[j] != '>' {
+				if trimmed[j] == '"' || trimmed[j] == '\'' {
+					q := trimmed[j]
+					j++
+					for j < len(trimmed) && trimmed[j] != q {
+						j++
+					}
+				}
+				j++
+			}
+			if j >= len(trimmed) {
+				return nil
+			}
+			i = j + 1
+			continue
 		}
-		i = pos + 1
+		if len(rest) >= 2 && rest[1] == '?' {
+			charRun = 0
+			end := bytes.Index(rest[2:], []byte("?>"))
+			if end < 0 {
+				return nil
+			}
+			i = pos + 2 + end + 2
+			continue
+		}
+		if len(rest) >= 2 && rest[1] == '/' {
+			charRun = 0
+			end := bytes.IndexByte(rest[2:], '>')
+			if end < 0 {
+				return nil
+			}
+			i = pos + 2 + end + 1
+			continue
+		}
+		// Start element tag: enforce attribute count & byte caps before Decoder.Token() allocates.
+		charRun = 0
+		j := pos + 1
+		// Scan element name.
+		for j < len(trimmed) && !isWS(trimmed[j]) && trimmed[j] != '>' && trimmed[j] != '/' {
+			j++
+		}
+		attrCount := 0
+		attrBytes := 0
+		for j < len(trimmed) {
+			for j < len(trimmed) && isWS(trimmed[j]) {
+				j++
+			}
+			if j >= len(trimmed) {
+				return nil
+			}
+			if trimmed[j] == '>' {
+				j++
+				break
+			}
+			if trimmed[j] == '/' {
+				if j+1 < len(trimmed) && trimmed[j+1] == '>' {
+					j += 2
+					break
+				}
+				j++
+				continue
+			}
+			// Parse attribute name.
+			nameStart := j
+			colonPos := -1
+			for j < len(trimmed) && !isWS(trimmed[j]) && trimmed[j] != '=' && trimmed[j] != '>' && trimmed[j] != '/' {
+				if trimmed[j] == ':' {
+					colonPos = j
+				}
+				j++
+			}
+			if j == nameStart {
+				// Malformed character inside start tag; advance so loop always terminates.
+				j++
+				continue
+			}
+			localLen := j - nameStart
+			if colonPos >= nameStart {
+				localLen = j - (colonPos + 1)
+			}
+			for j < len(trimmed) && isWS(trimmed[j]) {
+				j++
+			}
+			valLen := 0
+			if j < len(trimmed) && trimmed[j] == '=' {
+				j++
+				for j < len(trimmed) && isWS(trimmed[j]) {
+					j++
+				}
+				if j < len(trimmed) && (trimmed[j] == '"' || trimmed[j] == '\'') {
+					q := trimmed[j]
+					j++
+					valStart := j
+					endQ := bytes.IndexByte(trimmed[j:], q)
+					if endQ < 0 {
+						// Check partial value length before letting Decoder report syntax error.
+						if attrBytes+localLen+(len(trimmed)-valStart) > MaxXMLAttrBytes {
+							return fmt.Errorf("%w: element attribute bytes exceed %d", ErrPayloadTooLarge, MaxXMLAttrBytes)
+						}
+						return nil
+					}
+					valLen = endQ
+					j = valStart + endQ + 1
+				}
+			}
+			attrCount++
+			if attrCount > MaxXMLAttrsPerElement {
+				return fmt.Errorf("%w: element has more than %d attributes", ErrPayloadTooLarge, MaxXMLAttrsPerElement)
+			}
+			attrBytes += localLen + valLen
+			if attrBytes > MaxXMLAttrBytes {
+				return fmt.Errorf("%w: element attribute bytes exceed %d", ErrPayloadTooLarge, MaxXMLAttrBytes)
+			}
+		}
+		i = j
 	}
 	return nil
 }
@@ -1028,9 +1163,20 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 				if len(lineStack) > 0 {
 					curLineMeta = lineStack[len(lineStack)-1]
 					lineStack = lineStack[:len(lineStack)-1]
-					// Nested <fee_item_disc_cred> / <expense_item_disc_cred>: fold adjustment amounts into parent line.
-					for _, adj := range finished.adjRaws {
-						curLineMeta.adjRaws = append(curLineMeta.adjRaws, adj)
+					// Only fold nested <*_disc_cred> adjustments into parent line; flag invalid nesting.
+					if finished.isDiscCred {
+						for _, adj := range finished.adjRaws {
+							curLineMeta.adjRaws = append(curLineMeta.adjRaws, adj)
+						}
+					} else {
+						lineNo, _ := dec.InputPos()
+						doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+							Severity: "error",
+							Code:     "ERR_XML_NESTING",
+							Line:     lineNo,
+							Field:    name,
+							Message:  fmt.Sprintf("unexpected nested <%s> element inside line item", name),
+						})
 					}
 				} else {
 					if curInv != nil {
@@ -1340,6 +1486,8 @@ func (s *singleByteUTF8Reader) Read(p []byte) (int, error) {
 			} else if s.win1252 {
 				if r, ok := cp1252ToRune[b]; ok {
 					s.pending.WriteRune(r)
+				} else if b == 0x81 || b == 0x8D || b == 0x8F || b == 0x90 || b == 0x9D {
+					s.pending.WriteRune('\uFFFD')
 				} else {
 					s.pending.WriteRune(rune(b))
 				}
@@ -1415,10 +1563,21 @@ func FormatXMLDocument(doc *Document, target Dialect) ([]byte, error) {
 		for _, li := range inv.LineItems {
 			lineNet := li.ReportedTotalMinor
 			if li.TaxInclusive {
-				lineNet -= li.TaxTotalMinor
+				var ok bool
+				lineNet, ok = AddInt64Checked(lineNet, -li.TaxTotalMinor)
+				if li.TaxTotalMinor == math.MinInt64 || !ok {
+					return nil, fmt.Errorf("%w: invoice %q line net overflows int64", ErrPayloadTooLarge, inv.InvoiceNumber)
+				}
 			}
-			computedNet += lineNet
-			computedTax += li.TaxTotalMinor
+			var ok bool
+			computedNet, ok = AddInt64Checked(computedNet, lineNet)
+			if !ok {
+				return nil, fmt.Errorf("%w: invoice %q net total overflows int64", ErrPayloadTooLarge, inv.InvoiceNumber)
+			}
+			computedTax, ok = AddInt64Checked(computedTax, li.TaxTotalMinor)
+			if !ok {
+				return nil, fmt.Errorf("%w: invoice %q tax total overflows int64", ErrPayloadTooLarge, inv.InvoiceNumber)
+			}
 			if len(li.Taxes) > 0 || li.TaxRateE10 != 0 || li.TaxRateE6 != 0 || li.TaxTotalMinor != 0 || li.TaxType != "" {
 				hasLineTax = true
 			}
@@ -1435,7 +1594,11 @@ func FormatXMLDocument(doc *Document, target Dialect) ([]byte, error) {
 		}
 		invTot := inv.ReportedTotalMinor
 		if invTot == 0 && inv.ReportedTotalRaw == "" && len(inv.LineItems) > 0 {
-			invTot = invNet + invTax
+			var ok bool
+			invTot, ok = AddInt64Checked(invNet, invTax)
+			if !ok {
+				return nil, fmt.Errorf("%w: invoice %q total overflows int64", ErrPayloadTooLarge, inv.InvoiceNumber)
+			}
 		}
 
 		buf.WriteString("  <firm>\n")
@@ -1683,7 +1846,14 @@ func FormatXMLDocument(doc *Document, target Dialect) ([]byte, error) {
 				}
 				lineNetMinor := li.ReportedTotalMinor
 				if li.TaxInclusive {
-					lineNetMinor -= li.TaxTotalMinor
+					if li.TaxTotalMinor == math.MinInt64 {
+						return nil, fmt.Errorf("%w: invoice %q line net overflows int64", ErrPayloadTooLarge, inv.InvoiceNumber)
+					}
+					var ok bool
+					lineNetMinor, ok = AddInt64Checked(lineNetMinor, -li.TaxTotalMinor)
+					if !ok {
+						return nil, fmt.Errorf("%w: invoice %q line net overflows int64", ErrPayloadTooLarge, inv.InvoiceNumber)
+					}
 				}
 				writeTag("            ", "total_amount", FormatMinor(lineNetMinor, ms))
 				if len(li.Taxes) > 0 {

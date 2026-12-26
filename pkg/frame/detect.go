@@ -5,6 +5,30 @@ import (
 	"strings"
 )
 
+func containsFoldASCII(haystack []byte, lowerNeedle string) bool {
+	if len(lowerNeedle) == 0 {
+		return true
+	}
+	if len(haystack) < len(lowerNeedle) {
+		return false
+	}
+	first := lowerNeedle[0]
+	limit := len(haystack) - len(lowerNeedle)
+	for i := 0; i <= limit; i++ {
+		c := haystack[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		if hasPrefixFoldASCII(haystack[i:], lowerNeedle) {
+			return true
+		}
+	}
+	return false
+}
+
 // DetectDialect identifies the LEDES dialect from byte 0 (stripping optional UTF-8 BOM and leading whitespace)
 // and enforces the XML DTD/ENTITY firewall and UTF-16/NUL rejection.
 func DetectDialect(raw []byte) (Dialect, error) {
@@ -37,11 +61,10 @@ func DetectDialect(raw []byte) (Dialect, error) {
 			if strings.Contains(lowerAttrs, "2.1") || strings.Contains(lowerAttrs, "ledes21") {
 				return DialectXML21, nil
 			}
-			lowerHead := strings.ToLower(string(trimmed))
-			if strings.Contains(lowerHead, "<tax_tier_detail") || strings.Contains(lowerHead, "<fee_item_disc_cred") || strings.Contains(lowerHead, "<expense_item_disc_cred") {
+			if containsFoldASCII(trimmed, "<tax_tier_detail") || containsFoldASCII(trimmed, "<fee_item_disc_cred") || containsFoldASCII(trimmed, "<expense_item_disc_cred") {
 				return DialectXML22, nil
 			}
-			if strings.Contains(lowerHead, "<regulatory_statement") || strings.Contains(lowerHead, "<extend_header") {
+			if containsFoldASCII(trimmed, "<regulatory_statement") || containsFoldASCII(trimmed, "<extend_header") {
 				return DialectXML21, nil
 			}
 			return DialectXML20, nil

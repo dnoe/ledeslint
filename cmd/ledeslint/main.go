@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -21,7 +22,7 @@ import (
 )
 
 var (
-	version = "0.1.10"
+	version = "0.1.11"
 	commit  = "dev"
 )
 
@@ -390,8 +391,21 @@ func checkDocumentWithProfile(raw []byte, opts frame.ParseOptions, strictUTBMS b
 	}
 
 	requireUTBMS := strictUTBMS || prof.RequireUTBMS
+	type dupEntryKey struct {
+		typ          string
+		lfMatterID   string
+		clMatterID   string
+		tkID         string
+		date         string
+		unitsE4      int64
+		taskCode     string
+		expenseCode  string
+		activityCode string
+		totalMinor   int64
+		desc         string
+	}
 	for _, inv := range doc.Invoices {
-		seenEntries := make(map[string]int, len(inv.LineItems))
+		seenEntries := make(map[dupEntryKey]int, len(inv.LineItems))
 		for _, li := range inv.LineItems {
 			lineNo := li.RowIndex
 			if lineNo <= 0 {
@@ -465,19 +479,20 @@ func checkDocumentWithProfile(raw []byte, opts frame.ParseOptions, strictUTBMS b
 
 			if prof.CheckDuplicates && (upperType == "F" || upperType == "E") {
 				normDesc := strings.Join(strings.Fields(strings.ToLower(li.Description)), " ")
-				dupKey := fmt.Sprintf("%s|%s|%s|%s|%s|%d|%s|%s|%d|%s",
-					upperType,
-					strings.TrimSpace(li.LawFirmMatterID),
-					strings.TrimSpace(li.ClientMatterID),
-					strings.TrimSpace(li.TimekeeperID),
-					strings.TrimSpace(li.Date),
-					li.UnitsE4,
-					strings.ToUpper(strings.TrimSpace(li.TaskCode)),
-					strings.ToUpper(strings.TrimSpace(li.ExpenseCode)),
-					li.ReportedTotalMinor,
-					normDesc,
-				)
-				if prevLine, dup := seenEntries[dupKey]; dup {
+				dk := dupEntryKey{
+					typ:          upperType,
+					lfMatterID:   strings.TrimSpace(li.LawFirmMatterID),
+					clMatterID:   strings.TrimSpace(li.ClientMatterID),
+					tkID:         strings.TrimSpace(li.TimekeeperID),
+					date:         strings.TrimSpace(li.Date),
+					unitsE4:      li.UnitsE4,
+					taskCode:     strings.ToUpper(strings.TrimSpace(li.TaskCode)),
+					expenseCode:  strings.ToUpper(strings.TrimSpace(li.ExpenseCode)),
+					activityCode: strings.ToUpper(strings.TrimSpace(li.ActivityCode)),
+					totalMinor:   li.ReportedTotalMinor,
+					desc:         normDesc,
+				}
+				if prevLine, dup := seenEntries[dk]; dup {
 					diags = append(diags, frame.Diagnostic{
 						Severity: "warning",
 						Code:     "WARN_DUPLICATE_TIME_ENTRY",
@@ -486,7 +501,7 @@ func checkDocumentWithProfile(raw []byte, opts frame.ParseOptions, strictUTBMS b
 						Message:  fmt.Sprintf("Potential duplicate %s entry matching line %d.", upperType, prevLine),
 					})
 				} else {
-					seenEntries[dupKey] = li.LineNumber
+					seenEntries[dk] = li.LineNumber
 				}
 			}
 		}
@@ -748,7 +763,7 @@ func cmdParse(args []string, stdin io.Reader, stdout, stderr io.Writer, httpClie
 	fs := flag.NewFlagSet("parse", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	useAPI := fs.Bool("api", false, "call hosted api.ledeshook.dev /v1/parse")
-	profile := fs.String("profile", "standard", "portal profile (standard, legaltracker, counsellink, tymetrix360, brightflag)")
+	profile := fs.String("profile", "standard", "portal profile (standard, legaltracker, counsellink, tymetrix360, brightflag, simplelegal, onit, collaborati, legalx)")
 	repair := fs.String("repair", "none", "repair flags (none, mojibake, pipes, all)")
 	endpoint := fs.String("endpoint", "", "API base URL")
 	spendCap := fs.String("spend-cap", "", "optional X-Spend-Cap-USD header")
@@ -901,8 +916,8 @@ func cmdConvert(args []string, stdin io.Reader, stdout, stderr io.Writer, httpCl
 
 func isLoopbackHost(host string) bool {
 	h := strings.TrimSpace(host)
-	if idx := strings.LastIndexByte(h, ':'); idx > 0 && !strings.HasPrefix(h, "[") {
-		h = h[:idx]
+	if parsedHost, _, err := net.SplitHostPort(h); err == nil {
+		h = parsedHost
 	}
 	h = strings.Trim(h, "[]")
 	if strings.EqualFold(h, "localhost") || h == "127.0.0.1" || h == "::1" {
@@ -1061,6 +1076,27 @@ func readBoundedLine(r *bufio.Reader, maxBytes int) (string, error) {
 	}
 }
 
+const maxMCPHeaderLines = 16
+
+func parseMCPHeaderLine(line string) (name, val string, ok bool) {
+	colon := strings.IndexByte(line, ':')
+	if colon <= 0 {
+		return "", "", false
+	}
+	name = strings.TrimSpace(line[:colon])
+	if name == "" {
+		return "", "", false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isToken := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+		if !isToken {
+			return "", "", false
+		}
+	}
+	return name, strings.TrimSpace(line[colon+1:]), true
+}
+
 func readMCPMessage(r *bufio.Reader) ([]byte, bool, error) {
 	for {
 		line, err := readBoundedLine(r, maxMCPMessageBytes)
@@ -1074,35 +1110,85 @@ func readMCPMessage(r *bufio.Reader) ([]byte, bool, error) {
 			}
 			continue
 		}
-		if len(trimmed) >= 15 && strings.EqualFold(trimmed[:15], "Content-Length:") {
-			if len(line) > maxMCPHeaderBytes {
-				return nil, true, fmt.Errorf("MCP Content-Length header exceeds %d byte limit", maxMCPHeaderBytes)
+		if trimmed[0] == '{' || trimmed[0] == '[' {
+			if err != nil && err != io.EOF {
+				return nil, false, err
 			}
-			lenStr := strings.TrimSpace(trimmed[15:])
-			n, convErr := strconv.Atoi(lenStr)
-			if convErr != nil || n < 0 || n > maxMCPMessageBytes {
-				return nil, true, fmt.Errorf("invalid Content-Length %q", lenStr)
+			return []byte(trimmed), false, nil
+		}
+		hName, hVal, isHeader := parseMCPHeaderLine(trimmed)
+		if !isHeader {
+			if err != nil && err != io.EOF {
+				return nil, false, err
 			}
-			// Drain remaining header lines until blank line.
-			for {
-				hLine, hErr := readBoundedLine(r, maxMCPHeaderBytes)
-				if strings.TrimSpace(hLine) == "" {
-					break
+			return []byte(trimmed), false, nil
+		}
+
+		headerBytes := len(line)
+		if headerBytes > maxMCPHeaderBytes {
+			return nil, true, fmt.Errorf("MCP headers exceed %d byte limit", maxMCPHeaderBytes)
+		}
+		headerLines := 1
+		hasContentLength := false
+		contentLength := 0
+		handleHeader := func(name, val string) error {
+			if strings.EqualFold(name, "Content-Length") {
+				n, convErr := strconv.Atoi(val)
+				if convErr != nil || n < 0 || n > maxMCPMessageBytes {
+					return fmt.Errorf("invalid Content-Length %q", val)
 				}
-				if hErr != nil {
+				if hasContentLength {
+					return fmt.Errorf("conflicting Content-Length headers (%d and %d)", contentLength, n)
+				}
+				hasContentLength = true
+				contentLength = n
+			}
+			return nil
+		}
+		if hErr := handleHeader(hName, hVal); hErr != nil {
+			return nil, true, hErr
+		}
+		if err != nil {
+			return nil, true, err
+		}
+
+		for {
+			hLine, hErr := readBoundedLine(r, maxMCPHeaderBytes)
+			headerBytes += len(hLine)
+			if headerBytes > maxMCPHeaderBytes {
+				return nil, true, fmt.Errorf("MCP headers exceed %d byte limit", maxMCPHeaderBytes)
+			}
+			hTrimmed := strings.TrimSpace(hLine)
+			if hTrimmed == "" {
+				if hErr != nil && !errors.Is(hErr, io.EOF) {
 					return nil, true, hErr
 				}
+				break
 			}
-			payload := make([]byte, n)
-			if _, rErr := io.ReadFull(r, payload); rErr != nil {
-				return nil, true, rErr
+			headerLines++
+			if headerLines > maxMCPHeaderLines {
+				return nil, true, fmt.Errorf("MCP headers exceed %d line limit", maxMCPHeaderLines)
 			}
-			return payload, true, nil
+			hn, hv, ok := parseMCPHeaderLine(hTrimmed)
+			if !ok {
+				return nil, true, fmt.Errorf("malformed MCP header %q", hTrimmed)
+			}
+			if cErr := handleHeader(hn, hv); cErr != nil {
+				return nil, true, cErr
+			}
+			if hErr != nil {
+				return nil, true, hErr
+			}
 		}
-		if err != nil && err != io.EOF {
-			return nil, false, err
+
+		if !hasContentLength {
+			return nil, true, errors.New("missing Content-Length header")
 		}
-		return []byte(trimmed), false, nil
+		payload := make([]byte, contentLength)
+		if _, rErr := io.ReadFull(r, payload); rErr != nil {
+			return nil, true, rErr
+		}
+		return payload, true, nil
 	}
 }
 
@@ -1207,7 +1293,7 @@ func mcpToolsList() []map[string]any {
 				"required": []string{"payload"},
 				"properties": map[string]any{
 					"payload":      map[string]any{"type": "string", "description": "Raw LEDES invoice text or XML"},
-					"profile":      map[string]any{"type": "string", "description": "Portal profile: standard, legaltracker, counsellink, tymetrix360, brightflag"},
+					"profile":      map[string]any{"type": "string", "description": "Portal profile: standard, legaltracker, counsellink, tymetrix360, brightflag, simplelegal, onit, collaborati, legalx"},
 					"rounding":     map[string]any{"type": "string", "description": "Rounding mode: half_up or half_even"},
 					"repair":       map[string]any{"type": "string", "description": "Optional repairs: none, mojibake, pipes, all"},
 					"strict_utbms": map[string]any{"type": "boolean", "description": "Require UTBMS task/activity/expense codes"},
@@ -1216,7 +1302,7 @@ func mcpToolsList() []map[string]any {
 		},
 		{
 			"name":        "ledes_explain",
-			"description": "Offline encyclopedia lookup for UTBMS task/activity/expense codes (L100-L500, C100-C400, P100-P800, B100-B400, IP100-IP500, PA100-PA790, TR100-TR799, TM100-TM500, A101-A111, E101-E124), LEDES & LOC 2014 timekeeper classes, adjustment types, and LEDES diagnostic codes.",
+			"description": "Offline encyclopedia lookup for UTBMS task/activity/expense codes (L100-L500, C100-C400, P100-P800, B100-B400, IP100-IP500, PA100-PA790, TR100-TR799, TM100-TM500, A101-A114, E101-E131), LEDES & LOC 2014 timekeeper classes, adjustment types, and LEDES diagnostic codes.",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"query"},
