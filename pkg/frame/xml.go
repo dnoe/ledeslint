@@ -280,6 +280,7 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 		amtLine  int
 		taxType  string
 		taxOnTax bool
+		hasTiers bool
 	}
 	type pendingLine struct {
 		item       LineItem
@@ -301,10 +302,59 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 	var lineStack []*pendingLine
 	var pendingLines []*pendingLine
 	var pendingHeaderTaxes []pendingAmt
-	var pendingScopeExts []ExtendHeader
-	tkSummaries := make(map[string]tkSummaryEntry)
+	var firmExts []ExtendHeader
+	var clientExts []ExtendHeader
+	var matterExts []ExtendHeader
+	firmTKSums := make(map[string]tkSummaryEntry)
+	clientTKSums := make(map[string]tkSummaryEntry)
+	matterTKSums := make(map[string]tkSummaryEntry)
+	invTKSums := make(map[string]tkSummaryEntry)
+	inClientScope := false
+	inMatterScope := false
 	seenInvoices := make(map[string]bool)
 	explicitVersion := false
+
+	clearMap := func(m map[string]tkSummaryEntry) {
+		for k := range m {
+			delete(m, k)
+		}
+	}
+	lookupTKSum := func(id string) (tkSummaryEntry, bool) {
+		if e, ok := invTKSums[id]; ok {
+			return e, true
+		}
+		if e, ok := matterTKSums[id]; ok {
+			return e, true
+		}
+		if e, ok := clientTKSums[id]; ok {
+			return e, true
+		}
+		if e, ok := firmTKSums[id]; ok {
+			return e, true
+		}
+		return tkSummaryEntry{}, false
+	}
+	maxInv, maxLines := EffectiveLimits(opts)
+	appendScopeExt := func(ext ExtendHeader) bool {
+		switch {
+		case inMatterScope:
+			if len(matterExts) >= maxLines {
+				return false
+			}
+			matterExts = append(matterExts, ext)
+		case inClientScope:
+			if len(clientExts) >= maxLines {
+				return false
+			}
+			clientExts = append(clientExts, ext)
+		default:
+			if len(firmExts) >= maxLines {
+				return false
+			}
+			firmExts = append(firmExts, ext)
+		}
+		return true
+	}
 
 	var curTax pendingLineTax
 	var taxStack []pendingLineTax
@@ -328,7 +378,6 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 	var invOpenLine int
 	var matterStartIdx int
 
-	maxInv, maxLines := EffectiveLimits(opts)
 	maxSubElems := maxLines * 4
 	if maxSubElems < 16 {
 		maxSubElems = 16
@@ -490,7 +539,7 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 
 			// Backfill missing timekeeper attributes from <tksum>.
 			if li.TimekeeperID != "" {
-				if sumTK, ok := tkSummaries[li.TimekeeperID]; ok {
+				if sumTK, ok := lookupTKSum(li.TimekeeperID); ok {
 					if li.TimekeeperFirst == "" {
 						li.TimekeeperFirst = sumTK.first
 					}
@@ -692,9 +741,11 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 				seenInvoices[invKey] = true
 			}
 		}
-		if len(pendingScopeExts) > 0 {
-			merged := make([]ExtendHeader, 0, len(pendingScopeExts)+len(curInv.ExtendHeaders))
-			merged = append(merged, pendingScopeExts...)
+		if len(firmExts)+len(clientExts)+len(matterExts) > 0 {
+			merged := make([]ExtendHeader, 0, len(firmExts)+len(clientExts)+len(matterExts)+len(curInv.ExtendHeaders))
+			merged = append(merged, firmExts...)
+			merged = append(merged, clientExts...)
+			merged = append(merged, matterExts...)
 			merged = append(merged, curInv.ExtendHeaders...)
 			curInv.ExtendHeaders = merged
 		}
@@ -707,9 +758,7 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 		rawInvTax, rawInvTaxField, rawInvTaxLine = "", "", 0
 		invOpenLine = 0
 		matterStartIdx = 0
-		for k := range tkSummaries {
-			delete(tkSummaries, k)
-		}
+		clearMap(invTKSums)
 	}
 
 	for {
@@ -781,24 +830,34 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 				firm = entityInfo{}
 				client = entityInfo{}
 				matter = matterInfo{}
-				pendingScopeExts = nil
-				for k := range tkSummaries {
-					delete(tkSummaries, k)
-				}
+				inClientScope = false
+				inMatterScope = false
+				firmExts = nil
+				clientExts = nil
+				matterExts = nil
+				clearMap(firmTKSums)
+				clearMap(clientTKSums)
+				clearMap(matterTKSums)
+				clearMap(invTKSums)
 			case "client":
 				client = entityInfo{}
 				matter = matterInfo{}
-				for k := range tkSummaries {
-					delete(tkSummaries, k)
-				}
+				inClientScope = true
+				inMatterScope = false
+				clientExts = nil
+				matterExts = nil
+				clearMap(clientTKSums)
+				clearMap(matterTKSums)
+				clearMap(invTKSums)
 			case "matter":
 				matter = matterInfo{}
 				if curInv != nil {
 					matterStartIdx = len(pendingLines)
 				} else {
-					for k := range tkSummaries {
-						delete(tkSummaries, k)
-					}
+					inMatterScope = true
+					matterExts = nil
+					clearMap(matterTKSums)
+					clearMap(invTKSums)
 				}
 			case "tksum":
 				totalTKSums++
@@ -979,10 +1038,9 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 							}
 							curInv.ExtendHeaders = append(curInv.ExtendHeaders, item)
 						} else {
-							if len(pendingScopeExts) >= maxLines {
+							if !appendScopeExt(item) {
 								return nil, fmt.Errorf("%w: extend_header count exceeds maximum (%d)", ErrPayloadTooLarge, maxLines)
 							}
-							pendingScopeExts = append(pendingScopeExts, item)
 						}
 					}
 				} else {
@@ -995,10 +1053,9 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 						}
 						curInv.ExtendHeaders = append(curInv.ExtendHeaders, *curExt)
 					} else {
-						if len(pendingScopeExts) >= maxLines {
+						if !appendScopeExt(*curExt) {
 							return nil, fmt.Errorf("%w: extend_header count exceeds maximum (%d)", ErrPayloadTooLarge, maxLines)
 						}
-						pendingScopeExts = append(pendingScopeExts, *curExt)
 					}
 				}
 				curExt = nil
@@ -1044,7 +1101,7 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 				}
 
 			case name == "regulatory_statement":
-				if doc.Dialect == DialectXML20 {
+				if doc.Dialect == DialectXML20 && !explicitVersion {
 					doc.Dialect = DialectXML21
 				}
 				if curInv != nil && val != "" {
@@ -1060,9 +1117,9 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 				if len(taxStack) > 0 {
 					parentTax := taxStack[len(taxStack)-1]
 					taxStack = taxStack[:len(taxStack)-1]
-					curTax = parentTax
 					// Nested <tax_tier_detail> inside <tax> records a distinct tax tier if it has amount/rate.
 					if finishedTax.amtRaw != "" || finishedTax.rateRaw != "" {
+						parentTax.hasTiers = true
 						if curLineMeta != nil {
 							curLineMeta.taxRaws = append(curLineMeta.taxRaws, finishedTax)
 						} else if curInv != nil && finishedTax.amtRaw != "" {
@@ -1073,18 +1130,21 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 							})
 						}
 					}
+					curTax = parentTax
 				} else {
 					inTax = false
-					if curLineMeta != nil {
-						if finishedTax.amtRaw != "" || finishedTax.rateRaw != "" || finishedTax.taxType != "" {
-							curLineMeta.taxRaws = append(curLineMeta.taxRaws, finishedTax)
+					if !finishedTax.hasTiers {
+						if curLineMeta != nil {
+							if finishedTax.amtRaw != "" || finishedTax.rateRaw != "" || finishedTax.taxType != "" {
+								curLineMeta.taxRaws = append(curLineMeta.taxRaws, finishedTax)
+							}
+						} else if curInv != nil && finishedTax.amtRaw != "" {
+							pendingHeaderTaxes = append(pendingHeaderTaxes, pendingAmt{
+								raw:   finishedTax.amtRaw,
+								field: "tx_amt",
+								line:  finishedTax.amtLine,
+							})
 						}
-					} else if curInv != nil && finishedTax.amtRaw != "" {
-						pendingHeaderTaxes = append(pendingHeaderTaxes, pendingAmt{
-							raw:   finishedTax.amtRaw,
-							field: "tx_amt",
-							line:  finishedTax.amtLine,
-						})
 					}
 				}
 
@@ -1107,7 +1167,16 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 			case inTKSum && name == "tksum":
 				inTKSum = false
 				if curTKSum.id != "" {
-					tkSummaries[curTKSum.id] = curTKSum
+					switch {
+					case curInv != nil:
+						invTKSums[curTKSum.id] = curTKSum
+					case inMatterScope:
+						matterTKSums[curTKSum.id] = curTKSum
+					case inClientScope:
+						clientTKSums[curTKSum.id] = curTKSum
+					default:
+						firmTKSums[curTKSum.id] = curTKSum
+					}
 				}
 
 			case inTKSum:
@@ -1348,6 +1417,49 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 					curInv.PONumber = val
 				}
 
+			case name == "invoice":
+				flushInv()
+
+			case name == "matter":
+				if curInv != nil {
+					for i := matterStartIdx; i < len(pendingLines); i++ {
+						if pendingLines[i].item.LawFirmMatterID == "" {
+							pendingLines[i].item.LawFirmMatterID = matter.lfMatterID
+						}
+						if pendingLines[i].item.ClientMatterID == "" {
+							pendingLines[i].item.ClientMatterID = matter.clMatterID
+						}
+					}
+				} else {
+					inMatterScope = false
+					matterExts = nil
+					clearMap(matterTKSums)
+				}
+				matter = matterInfo{}
+
+			case name == "client":
+				inClientScope = false
+				inMatterScope = false
+				clientExts = nil
+				matterExts = nil
+				clearMap(clientTKSums)
+				clearMap(matterTKSums)
+				client = entityInfo{}
+				matter = matterInfo{}
+
+			case name == "firm":
+				inClientScope = false
+				inMatterScope = false
+				firmExts = nil
+				clientExts = nil
+				matterExts = nil
+				clearMap(firmTKSums)
+				clearMap(clientTKSums)
+				clearMap(matterTKSums)
+				firm = entityInfo{}
+				client = entityInfo{}
+				matter = matterInfo{}
+
 			case parent == "firm" || parent == "lf_address":
 				switch name {
 				case "lf_id", "law_firm_id":
@@ -1412,20 +1524,6 @@ func ParseXMLDocument(raw []byte, dialect Dialect, opts ParseOptions) (*Document
 					curInv.MatterTaxID = firstNonEmptyStr(curInv.MatterTaxID, matter.taxID)
 					curInv.PONumber = firstNonEmptyStr(curInv.PONumber, matter.poNumber)
 				}
-
-			case name == "matter" && curInv != nil:
-				for i := matterStartIdx; i < len(pendingLines); i++ {
-					if pendingLines[i].item.LawFirmMatterID == "" {
-						pendingLines[i].item.LawFirmMatterID = matter.lfMatterID
-					}
-					if pendingLines[i].item.ClientMatterID == "" {
-						pendingLines[i].item.ClientMatterID = matter.clMatterID
-					}
-				}
-				matter = matterInfo{}
-
-			case name == "invoice":
-				flushInv()
 			}
 
 			if len(stack) > 0 {
